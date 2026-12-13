@@ -1,0 +1,94 @@
+{
+  "name": "Public libjpeg-turbo Windows builder",
+  "on": {
+    "workflow_dispatch": {
+      "inputs": {
+        "mode": {
+          "type": "choice",
+          "options": [
+            "inventory",
+            "configure",
+            "build"
+          ],
+          "required": true,
+          "default": "inventory",
+          "description": "D00 accepted gate"
+        },
+        "workflow_commit": {
+          "type": "string",
+          "required": true,
+          "description": "Approved full commit SHA"
+        },
+        "inventory_sha256": {
+          "type": "string",
+          "required": false,
+          "description": "Accepted R2 fingerprint; required after inventory"
+        },
+        "graph_sha256": {
+          "type": "string",
+          "required": false,
+          "description": "Accepted R3 graph; required for build"
+        },
+        "review_reference": {
+          "type": "string",
+          "required": true,
+          "description": "Documentary D00 reference; not an authority signature"
+        }
+      }
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "concurrency": {
+    "group": "tj-windows-public-builder",
+    "cancel-in-progress": false
+  },
+  "jobs": {
+    "public-builder": {
+      "runs-on": "windows-2022",
+      "timeout-minutes": 35,
+      "env": {
+        "MODE": "${{ inputs.mode }}",
+        "EXPECTED_COMMIT": "${{ inputs.workflow_commit }}",
+        "EXPECTED_INVENTORY": "${{ inputs.inventory_sha256 }}",
+        "EXPECTED_GRAPH": "${{ inputs.graph_sha256 }}",
+        "REVIEW_REFERENCE": "${{ inputs.review_reference }}",
+        "WORKFLOW_COMMIT": "${{ github.workflow_sha }}"
+      },
+      "steps": [
+        {
+          "name": "Read only approved public scripts",
+          "uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+          "with": {
+            "ref": "${{ github.workflow_sha }}",
+            "persist-credentials": false,
+            "fetch-depth": 1,
+            "sparse-checkout": "remote/",
+            "sparse-checkout-cone-mode": false,
+            "submodules": false,
+            "lfs": false
+          }
+        },
+        {
+          "name": "Validate commit and execute selected gate",
+          "shell": "powershell",
+          "run": "$ErrorActionPreference = 'Stop'\nif ($env:EXPECTED_COMMIT -notmatch '^[0-9a-fA-F]{40}$' -or $env:EXPECTED_COMMIT -ine $env:WORKFLOW_COMMIT) { throw 'Workflow commit mismatch' }\nif ($env:MODE -ne 'inventory' -and $env:EXPECTED_INVENTORY -notmatch '^[0-9a-fA-F]{64}$') { throw 'Accepted inventory required' }\nif ($env:MODE -eq 'build' -and $env:EXPECTED_GRAPH -notmatch '^[0-9a-fA-F]{64}$') { throw 'Accepted graph required' }\nif ($env:REVIEW_REFERENCE -notmatch '^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$') { throw 'Invalid review reference' }\n& python.exe -I -B remote/remote_builder.py\nif ($LASTEXITCODE -ne 0) { throw ('Builder exit ' + $LASTEXITCODE) }\n"
+        },
+        {
+          "name": "Preserve reviewed evidence",
+          "if": "${{ always() && env.TJ_EXPORT != '' }}",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "tj-win-${{ inputs.mode }}-${{ github.run_id }}-${{ github.run_attempt }}",
+            "path": "${{ env.TJ_EXPORT }}",
+            "if-no-files-found": "error",
+            "retention-days": 7,
+            "overwrite": false,
+            "include-hidden-files": false
+          }
+        }
+      ]
+    }
+  }
+}
