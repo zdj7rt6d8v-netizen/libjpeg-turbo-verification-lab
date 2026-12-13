@@ -31,7 +31,7 @@ def safe_name(name,isdir,dest):
   need(not any(ord(c)<32 or ord(c)==127 or c in '<>:"\\|?*' for c in part),
        "Windows/ADS path")
   stem=part.split(".",1)[0].upper()
-  need(not re.fullmatch(r"(CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[0-9Â¹Â²Â³]|LPT[0-9Â¹Â²Â³])",stem),
+  need(not re.fullmatch(r"(CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])",stem),
        "Windows reserved name")
  p=pathlib.Path(dest).joinpath(*parts)
  need(len(str(p))<260,"Windows MAX_PATH")
