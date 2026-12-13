@@ -1,10 +1,20 @@
 """Public-only Windows/MSVC builder. Administrative gates are enforced outside this script."""
 import argparse, hashlib, importlib.util, io, json, os, pathlib, re, shutil
-import struct, subprocess, sys, tarfile, time, urllib.parse, urllib.request
+import stat, struct, subprocess, sys, tarfile, time, urllib.parse, urllib.request
+import unicodedata, zipfile, xml.etree.ElementTree as ET
 
 PACKAGE='C27AD72A68DA151177929AA969AE773A2DA5AC2AF9CE946079314FDAC8CECE7F'
 CORE='0FAE6998224DA08178F2AD7E456C4BC2D9364B748B57BF6FB352A023F72066B3'
 SIZE=2549854
+NASM_URL='https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip'
+NASM_SIZE=641314
+NASM_SHA='161D0BFAFF53C2F9E9F3E69FD0672323EBABAFD1268976A5CEC11BE92A19AEE7'
+NASM_TRUST='D00 accepted official HTTPS + exact size + secondary Baulk blob e94984227a7eeb57361d7e7676a61d5adc15cb76; NOT an official signature or independent publisher authentication'
+# Executable-member pins require separate D00 accreditation. The ZIP pin is NOT
+# a pin for nasm.exe. No executable-member identity was supplied at this gate.
+# Future entries: SHA256 -> {bytes: int, version: '3.02', review_reference: str}.
+# Never populate this table from environment variables, names or self-asserted receipts.
+NASM_EXISTING_PINS={}
 APIS=['tjInitCompress','tjInitDecompress','tjDestroy','tjBufSize','tjCompress2','tjDecompress2','tjDecompressHeader3']
 LICENSES=['LICENSE.md','README.ijg','release/License.rtf','src/spng/LICENSE',
           'src/spng/libpng-LICENSE.txt','src/spng/zlib/LICENSE','testimages/LICENSE.txt','src/md5/md5.c']
@@ -13,6 +23,70 @@ def canonical(o):return json.dumps(o,sort_keys=True,separators=(',',':'),ensure_
 def sha(p):return digest(pathlib.Path(p).read_bytes())
 def require(c,m):
     if not c:raise RuntimeError(m)
+
+def normalize_inventory_paths(value,lab_root,nasm_root,key=None):
+    """Normalize only path values, recursively, BEFORE any JSON serialization."""
+    if isinstance(value,dict):return {k:normalize_inventory_paths(v,lab_root,nasm_root,k) for k,v in value.items()}
+    if isinstance(value,list):return [normalize_inventory_paths(v,lab_root,nasm_root,key) for v in value]
+    if isinstance(value,tuple):return tuple(normalize_inventory_paths(v,lab_root,nasm_root,key) for v in value)
+    if not isinstance(value,str) or key not in ('path','vs_installation','INCLUDE','LIB','PATH'):return value
+    def one(p):
+        # PureWindowsPath keeps this regression independent of the host OS.
+        w=pathlib.PureWindowsPath(p)
+        if not w.is_absolute():return p
+        for root,label in ((nasm_root,'@NASM@'),(lab_root,'@LAB@')):
+            r=pathlib.PureWindowsPath(root)
+            require(r.is_absolute(),'Inventory normalization root not absolute')
+            try:tail=w.relative_to(r)
+            except ValueError:continue
+            return label+('/'+tail.as_posix() if tail.parts else '')
+        return p  # Unrelated paths and path-prefix lookalikes remain material.
+    return ';'.join(one(p) for p in value.split(';'))
+
+def nasm_existing_decision(probes,pins):
+    """Metadata-only gate: never downloads, launches or trusts unknown files."""
+    for probe in probes:
+        d=probe.get('identity',{});pin=pins.get(d.get('sha256'))
+        if pin is not None:
+            require(isinstance(pin.get('bytes'),int) and pin['bytes']>0 and pin.get('version')=='3.02'
+                    and bool(pin.get('review_reference')),'Invalid D00 NASM executable accreditation')
+            if (d.get('bytes')==pin['bytes'] and d.get('machine')=='0x8664' and d.get('optional_magic')=='0x20b'):
+                return dict(action='REUSE_ACCREDITED',path=probe['path'],pin=pin)
+    state='EXISTING_UNACCREDITED' if any(p.get('identity') for p in probes) else 'ABSENT'
+    return dict(action='ACQUIRE_PORTABLE',reason='No admissible existing distribution',existing_state=state)
+
+def tools_revision_regressions():
+    """Only pure synthetic data; invoked remotely before tool resolution, not locally."""
+    roots=[(r'D:\a\_temp\tj-public-1-1',r'D:\a\_temp\TJ-NASM-3.02-001'),
+           (r'E:\other\temp\tj-public-9-2',r'E:\other\temp\TJ-NASM-3.02-001')]
+    def fixture(lab,nasm):
+        return dict(tools={'nasm':dict(path=nasm+r'\extract\nasm.exe',sha256='A'*64,bytes=123,version='3.02',
+                        provenance={'admission':{'identity':{'path':nasm+r'\extract\nasm.exe'}}})},
+                    logs=[{'path':lab+r'\out\inventory.json'}],
+                    environment={'PATH':nasm+r'\extract;C:\Windows\System32'},sdk_inputs=[{'path':r'C:\SDK\ucrt.lib'}])
+    a,b=[normalize_inventory_paths(fixture(l,n),l,n) for l,n in roots]
+    require(canonical(a)==canonical(b),'Runner temp roots leaked into canonical inventory')
+    require(json.loads(canonical(a))==a and a['tools']['nasm']['path']=='@NASM@/extract/nasm.exe','JSON/path normalization regression')
+    # A sibling with a matching textual prefix is NOT a descendant.
+    l,n=roots[0];lookalike={'path':n+r'-other\nasm.exe'}
+    require(normalize_inventory_paths(lookalike,l,n)==lookalike,'Path-prefix over-normalization')
+    for field,new in [('sha256','B'*64),('bytes',124),('version','3.03')]:
+        changed=fixture(*roots[1]);changed['tools']['nasm'][field]=new
+        require(canonical(normalize_inventory_paths(changed,*roots[1]))!=canonical(a),'Material tool drift erased: '+field)
+    changed=fixture(*roots[1]);changed['sdk_inputs'][0]['path']=r'C:\SDK2\ucrt.lib'
+    require(canonical(normalize_inventory_paths(changed,*roots[1]))!=canonical(a),'Material SDK path drift erased')
+    changed=fixture(*roots[1]);changed['environment']['PATH']+=r';C:\Unapproved'
+    require(canonical(normalize_inventory_paths(changed,*roots[1]))!=canonical(a),'Material PATH drift erased')
+    pin=dict(bytes=123,version='3.02',review_reference='SYNTHETIC_ONLY')
+    known=dict(path=r'C:\Synthetic\NASM\nasm.exe',identity=dict(sha256='A'*64,bytes=123,machine='0x8664',optional_magic='0x20b'))
+    require(nasm_existing_decision([known],{'A'*64:pin})['action']=='REUSE_ACCREDITED','Accredited NASM would download')
+    require(nasm_existing_decision([known],{})['existing_state']=='EXISTING_UNACCREDITED','Unknown NASM admitted')
+    require(nasm_existing_decision([dict(path='synthetic-absent',status='ABSENT')],{})['existing_state']=='ABSENT','Absent NASM state')
+    wrong=dict(known,identity=dict(known['identity'],bytes=124))
+    require(nasm_existing_decision([wrong],{'A'*64:pin})['action']=='ACQUIRE_PORTABLE','Size mismatch reused')
+    return dict(result='PASS',cases=['two-root-canonical-stability','json-roundtrip','prefix-boundary','hash-drift','size-drift','version-drift',
+                                  'sdk-path-drift','PATH-drift','accredited-reuse','unaccredited-acquire','absent-acquire','accreditation-size-mismatch'],
+                limitations='Pure metadata regressions; no tool executed, no download. ZIP20 remain separate.')
 
 class Builder:
     def __init__(self):
@@ -31,6 +105,9 @@ class Builder:
         spec=importlib.util.spec_from_file_location(name,path);m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m);return m
     def clean(self,s):
         s=s.replace(str(self.root),'@LAB@').replace(str(self.root).replace('\\','/'),'@LAB@')
+        # A fixed private tools subtree is the same material input across ephemeral runners.
+        tools=pathlib.Path(self.env['RUNNER_TEMP'])/'TJ-NASM-3.02-001'
+        s=s.replace(str(tools),'@NASM@').replace(str(tools).replace('\\','/'),'@NASM@')
         s=re.sub(r'https://[^\s<>"\']+',lambda m:m.group(0).split('?')[0],s)
         s=re.sub(r'(?i)(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)','[REDACTED]',s)
         require(not re.search(r'(?i)BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY|\.private(?:[\\/\s]|$)',s),'Restricted content in export')
@@ -70,8 +147,249 @@ class Builder:
             d['machine']=hex(struct.unpack_from('<H',b,q+4)[0])
             d['optional_magic']=hex(struct.unpack_from('<H',b,q+24)[0])
         return d
+    def tool_file(self,p):
+        p=pathlib.Path(p);self.E.safe_chain(p);s=p.lstat()
+        require(stat.S_ISREG(s.st_mode) and s.st_nlink==1,'Tool not an exclusive regular file: '+str(p))
+        d=self.identity(p);require(d.get('machine')=='0x8664' and d.get('optional_magic')=='0x20b','Tool not PE32+ AMD64')
+        return d
+    def choose_ninja(self,vs):
+        rows=[];selected=None
+        shim=shutil.which('ninja.exe',path=self.env.get('PATH',''))
+        if shim:self.ninja_shim=self.identity(shim)
+        # Only the two literal candidates accepted by D00; never run the shim/manager.
+        candidates=[(pathlib.Path(r'C:\ProgramData\Chocolatey\lib\ninja\tools\ninja.exe'),'chocolatey'),
+                    (pathlib.Path(r'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'),'visual-studio')]
+        for p,kind in candidates:
+            self.E.safe_chain(p)
+            if not p.exists():rows.append(dict(path=str(p),status='ABSENT'));continue
+            d=self.tool_file(p)
+            if kind=='chocolatey':
+                metadata=p.parents[1]/'ninja.nuspec';self.E.safe_chain(metadata)
+                raw=metadata.read_bytes();require(len(raw)<=131072,'Ninja package metadata limit')
+                require(b'<!DOCTYPE' not in raw.upper() and b'<!ENTITY' not in raw.upper(),'XML declarations forbidden')
+                xml=ET.fromstring(raw);fields={x.tag.rsplit('}',1)[-1]:x.text for x in xml.iter() if x.tag.rsplit('}',1)[-1] in ('id','version')}
+                require(fields.get('id','').lower()=='ninja' and re.fullmatch(r'\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.]+)?',fields.get('version','')),'Ninja package identity')
+                provenance=dict(type=kind,metadata=self.identity(metadata),package_version=fields['version'])
+            else:
+                require(vs is not None and p==pathlib.Path(vs)/'Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe','Ninja not under discovered VS installation')
+                provenance=dict(type=kind,vs_installation=str(vs),basis='vswhere installed VC component and literal VS CMake/Ninja path; runner infrastructure trust')
+            # Version execution only after physical, PE and provenance checks.
+            version=self.command([p,'--version'],timeout=30).strip()
+            require(re.fullmatch(r'\d+\.\d+\.\d+(?:[.-][A-Za-z0-9.]+)?',version),'Ninja version format')
+            if kind=='chocolatey':require(version==provenance['package_version'],'Ninja package/version mismatch')
+            require(self.tool_file(p)==d,'Ninja changed during version query')
+            rows.append(dict(**d,provenance=provenance,version=version,status='SELECTED'))
+            selected=p;break
+        self.record('tools/ninja-resolution.json',dict(shim=getattr(self,'ninja_shim',None),candidates=rows))
+        require(selected is not None,'Real Ninja not identified in approved candidates')
+        self.ninja_provenance=rows[-1]['provenance']
+        return selected
+    def zip_plan(self,z,dest,max_count=256,max_file=16*1024*1024,max_total=32*1024*1024):
+        infos=z.infolist();require(0<len(infos)<=max_count,'ZIP count limit')
+        rows=[];seen={};spellings={};total=0
+        for i in infos:
+            n=i.orig_filename;directory=i.is_dir()
+            require(n==i.filename and n and '\x00' not in n and not n.startswith(('/','\\')) and '\\' not in n,'ZIP absolute/NUL/backslash')
+            n=n[:-1] if directory else n;parts=n.split('/')
+            require(all(x not in ('','.','..') for x in parts),'ZIP traversal')
+            for part in parts:
+                require(unicodedata.normalize('NFC',part)==part and len(part)<=255 and not part.endswith((' ','.')),'ZIP Windows spelling')
+                require(not any(ord(c)<32 or ord(c)==127 or c in '<>:"\\|?*' for c in part),'ZIP ADS/Windows path')
+                require(not re.fullmatch(r'(CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[0-9¹²³]|LPT[0-9¹²³])',part.split('.')[0].upper()),'ZIP reserved name')
+            p=pathlib.Path(dest).joinpath(*parts);require(len(str(p))<260,'ZIP path length')
+            self.E.safe_chain(p)
+            mode=(i.external_attr>>16)&0xffff;kind=stat.S_IFMT(mode)
+            require(kind in (0,stat.S_IFREG,stat.S_IFDIR) and not (i.external_attr&0x400),'ZIP link/reparse/special')
+            require(not kind or (kind==stat.S_IFDIR)==directory,'ZIP type mismatch')
+            # Unknown extra fields can encode Unix link/special metadata. Fail closed.
+            extra=i.extra
+            while extra:
+                require(len(extra)>=4,'ZIP malformed extra');tag,length=struct.unpack_from('<HH',extra)
+                require(length<=len(extra)-4 and tag in (0x5455,0x000a),'ZIP unsupported extra/link metadata')
+                extra=extra[4+length:]
+            require(not i.flag_bits&1 and i.compress_type in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED),'ZIP encryption/compression')
+            require(0<=i.file_size<=max_file and (not directory or i.file_size==0),'ZIP file size')
+            total+=i.file_size;require(total<=max_total,'ZIP total size')
+            key=n.casefold();require(key not in seen,'ZIP case/duplicate collision');seen[key]=directory
+            for j in range(1,len(parts)+1):
+                prefix='/'.join(parts[:j]);k=prefix.casefold()
+                require(k not in spellings or spellings[k]==prefix,'ZIP parent case collision');spellings[k]=prefix
+            rows.append((i,p,directory))
+        for i,p,d in rows:
+            parts=i.filename.rstrip('/').split('/')
+            for j in range(1,len(parts)):require(seen.get('/'.join(parts[:j]).casefold(),True),'ZIP file ancestor')
+        return rows,total
+    def zip_readback(self,p,expected,identity=None):
+        self.E.safe_chain(p);s=p.lstat()
+        require(stat.S_ISREG(s.st_mode) and s.st_nlink==1,'ZIP readback hardlink/type')
+        require(not identity or (s.st_dev,s.st_ino)==identity,'ZIP identity changed')
+        require(p.read_bytes()==expected,'ZIP readback bytes')
+    def zip_extract(self,blob,dest):
+        self.E.check_empty(dest)
+        with zipfile.ZipFile(io.BytesIO(blob)) as z:
+            plan,total=self.zip_plan(z,dest)
+            # Validate CRC and all bounded decompressed bytes before the first write.
+            payload=[]
+            for i,p,d in plan:
+                with z.open(i) as f:data=f.read(i.file_size+1)
+                require(len(data)==i.file_size,'ZIP expanded length');payload.append((p,d,data))
+        rows=[]
+        for p,d,data in payload:
+            self.E.safe_chain(p);p.parent.mkdir(parents=True,exist_ok=True);self.E.safe_chain(p.parent)
+            if d:
+                if not p.exists():p.mkdir()
+                require(p.is_dir(),'ZIP directory collision');continue
+            with p.open('xb') as f:f.write(data)
+            s=p.lstat();self.zip_readback(p,data,(s.st_dev,s.st_ino))
+            rows.append(dict(path=p.relative_to(dest).as_posix(),bytes=len(data),sha256=digest(data)))
+        expected={p.relative_to(dest).as_posix():data for p,d,data in payload if not d}
+        actual=set()
+        for root,dirs,files in os.walk(dest,followlinks=False):
+            self.E.safe_chain(root)
+            for n in dirs:self.E.safe_chain(pathlib.Path(root)/n)
+            for n in files:
+                p=pathlib.Path(root)/n;name=p.relative_to(dest).as_posix();require(name in expected,'ZIP unexpected file')
+                self.zip_readback(p,expected[name]);actual.add(name)
+        require(actual==set(expected),'ZIP missing readback file')
+        return rows
+    def zip_synthetic(self,base):
+        base.mkdir();results=[]
+        def archive(items):
+            f=io.BytesIO()
+            with zipfile.ZipFile(f,'w') as z:
+                for name,data,attrs,extra in items:
+                    i=zipfile.ZipInfo(name);i.external_attr=attrs;i.extra=extra;z.writestr(i,data)
+            return f.getvalue()
+        def reject(label,blob,reason,**limits):
+            dest=base/label;dest.mkdir();caught=None
+            try:
+                with zipfile.ZipFile(io.BytesIO(blob)) as z:self.zip_plan(z,dest,**limits)
+            except RuntimeError as ex:caught=str(ex)
+            require(caught is not None and reason in caught and not any(dest.iterdir()),'ZIP synthetic rejected for wrong reason: '+label)
+            results.append(dict(case=label,result='PASS',rejection=caught))
+        regular=stat.S_IFREG<<16
+        for label,name,reason in [('traversal','../x','traversal'),('absolute','/x','absolute'),('drive','C:/x','ADS'),('unc','\\\\host\\x','absolute'),('ads','x:y','ADS'),('reserved','NUL.txt','reserved'),('trailing','x.','spelling')]:
+            reject(label,archive([(name,b'x',regular,b'')]),reason)
+        for label,attrs in [('symlink',stat.S_IFLNK<<16),('special',stat.S_IFIFO<<16),('reparse',regular|0x400)]:
+            reject(label,archive([('x',b'x',attrs,b'')]),'link/reparse/special')
+        reject('link-extra',archive([('x',b'x',regular,struct.pack('<HH',0x000d,0))]),'extra/link')
+        reject('case',archive([('a',b'x',regular,b''),('A',b'y',regular,b'')]),'collision')
+        reject('parent-case',archive([('A/a',b'x',regular,b''),('a/b',b'y',regular,b'')]),'parent case')
+        reject('ancestor',archive([('a',b'x',regular,b''),('a/b',b'y',regular,b'')]),'file ancestor')
+        two=archive([('a',b'xx',regular,b''),('b',b'yy',regular,b'')])
+        reject('count-limit',two,'count limit',max_count=1)
+        reject('file-limit',two,'file size',max_file=1)
+        reject('total-limit',two,'total size',max_total=3)
+        good=archive([('dir/ok.txt',b'synthetic',regular,b'')]);dest=base/'positive';dest.mkdir()
+        rows=self.zip_extract(good,dest);require(len(rows)==1,'ZIP positive fixture');results.append(dict(case='positive-readback',result='PASS'))
+        # Effective no-overwrite/nonempty rejection, with preserved fixture bytes.
+        try:self.zip_extract(good,dest)
+        except ValueError as ex:require('not empty' in str(ex),'Wrong nonempty rejection')
+        else:raise RuntimeError('ZIP overwrite accepted')
+        require((dest/'dir/ok.txt').read_bytes()==b'synthetic','ZIP overwrite mutation');results.append(dict(case='nonempty-no-overwrite',result='PASS'))
+        # Actual link metadata test uses only the fixture just written above.
+        original=dest/'dir/ok.txt';alias=base/'hardlink-alias';os.link(original,alias)
+        require(original.stat().st_nlink==2 and alias.stat().st_ino==original.stat().st_ino,'Hardlink fixture not established')
+        try:self.zip_readback(original,b'synthetic')
+        except RuntimeError as ex:require('hardlink/type' in str(ex),'Wrong hardlink rejection')
+        else:raise RuntimeError('ZIP hardlink readback accepted')
+        results.append(dict(case='actual-hardlink-readback',result='PASS',st_nlink=2))
+        # No deletion/cleanup: all synthetic evidence remains in the private scratch tree.
+        self.record('tools/nasm-zip-synthetic.json',dict(result='PASS',cases=results,limitations='Reparse archive metadata tested; no privileged native junction creation or universal race/confinement claim'))
+    def nasm_imports(self,p):
+        # Static PE import parsing; never loads the executable or an imported DLL.
+        b=p.read_bytes();require(len(b)>=64 and b[:2]==b'MZ','NASM DOS header')
+        pe=struct.unpack_from('<I',b,60)[0];require(pe+24<=len(b) and b[pe:pe+4]==b'PE\0\0','NASM PE header')
+        sections=struct.unpack_from('<H',b,pe+6)[0];optsize=struct.unpack_from('<H',b,pe+20)[0];op=pe+24
+        require(op+optsize<=len(b) and optsize>=240 and struct.unpack_from('<H',b,op)[0]==0x20b,'NASM PE64 optional header')
+        require(struct.unpack_from('<I',b,op+108)[0]>=14,'NASM PE directories')
+        require(struct.unpack_from('<II',b,op+112+13*8)==(0,0),'Unreviewed NASM delay imports')
+        table=op+optsize;require(table+sections*40<=len(b) and sections<=96,'NASM section table')
+        def offset(rva):
+            if rva<struct.unpack_from('<I',b,op+60)[0]:require(rva<len(b),'NASM header RVA');return rva
+            for i in range(sections):
+                s=table+i*40;vsize,va,size,raw=struct.unpack_from('<IIII',b,s+8)
+                if va<=rva<va+max(vsize,size):
+                    require(rva-va<size and raw+rva-va<len(b),'NASM import RVA');return raw+rva-va
+            raise RuntimeError('NASM unmapped import RVA')
+        rva,length=struct.unpack_from('<II',b,op+120);names=[]
+        if rva:
+            require(20<=length<=65536,'NASM import directory size')
+            for i in range(min(length//20,256)):
+                q=offset(rva+i*20);require(q+20<=len(b),'NASM import bounds');desc=struct.unpack_from('<IIIII',b,q)
+                if not any(desc):break
+                q=offset(desc[3]);end=b.find(b'\0',q,min(q+256,len(b)));require(end>q,'NASM import name')
+                name=b[q:end].decode('ascii');require(re.fullmatch(r'[A-Za-z0-9_.-]+\.dll',name,re.I),'NASM import DLL spelling');names.append(name)
+            else:raise RuntimeError('NASM unterminated import table')
+        return names
+    def admit_nasm(self,p):
+        d=self.tool_file(p);imports=[]
+        for name in self.nasm_imports(p):
+            if name.lower().startswith(('api-ms-win-','ext-ms-win-')):
+                imports.append(dict(name=name,resolution='Windows API-set contract; not loaded by this inspection'));continue
+            dep=pathlib.Path(self.env['SYSTEMROOT'])/'System32'/name
+            self.E.safe_chain(dep);info=self.identity(dep)
+            require(info.get('machine')=='0x8664','NASM dependency not system AMD64')
+            imports.append(dict(name=name,resolution='System32 static candidate',identity=info))
+        return dict(identity=d,imports=imports,limitations='Direct imports only; no LoadLibrary, no transitive/forwarder runtime claim. Windows runner infrastructure trust.')
+    def choose_nasm(self):
+        probes=[]
+        for key in ('PROGRAMFILES','PROGRAMFILES(X86)','LOCALAPPDATA'):
+            require(self.env.get(key) and pathlib.Path(self.env[key]).is_absolute(),'Unresolved NASM environment root')
+            p=pathlib.Path(self.env[key])/'NASM/nasm.exe';self.E.safe_chain(p)
+            if not p.exists():probes.append(dict(path=str(p),status='ABSENT'));continue
+            d=self.tool_file(p)
+            # Mere presence is not trust; apply separately accredited member pins
+            # BEFORE creating staging or opening any network connection.
+            probes.append(dict(path=str(p),status='PRESENT_NOT_ENROLLED',identity=d))
+        self.record('tools/nasm-existing.json',probes)
+        decision=nasm_existing_decision(probes,NASM_EXISTING_PINS)
+        self.record('tools/nasm-acquisition-decision.json',decision)
+        if decision['action']=='REUSE_ACCREDITED':
+            selected=pathlib.Path(decision['path']);admission=self.admit_nasm(selected)
+            require(admission['identity']==next(x['identity'] for x in probes if x['path']==decision['path']),'Accredited NASM changed')
+            self.nasm_provenance=dict(version='3.02',source='EXISTING_D00_ACCREDITED',accreditation=decision['pin'],admission=admission)
+            self.record('tools/nasm-resolution.json',dict(selected=str(selected),acquisition='NOT_REQUIRED',provenance=self.nasm_provenance))
+            return selected
+        require(decision['action']=='ACQUIRE_PORTABLE','Unexpected NASM acquisition decision')
+        stage=pathlib.Path(self.env['RUNNER_TEMP'])/'TJ-NASM-3.02-001';self.E.safe_chain(stage)
+        require(not stage.exists(),'NASM staging already exists');stage.mkdir()
+        for name in ('download','extract','evidence'):(stage/name).mkdir()
+        self.zip_synthetic(stage/'evidence'/'synthetic')
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*args):return None
+        target=stage/'download/nasm-3.02-win64.zip';total=0;started=time.monotonic()
+        with urllib.request.build_opener(NoRedirect).open(NASM_URL,timeout=30) as r:
+            require(r.status==200 and r.geturl()==NASM_URL,'NASM URL/status drift')
+            require(r.headers.get('Content-Length')==str(NASM_SIZE),'NASM HTTP size drift')
+            with target.open('xb') as f:
+                while True:
+                    require(time.monotonic()-started<=120,'NASM download deadline')
+                    chunk=r.read(min(65536,NASM_SIZE-total+1))
+                    if not chunk:break
+                    require(total+len(chunk)<=NASM_SIZE,'NASM download limit');f.write(chunk);total+=len(chunk)
+        self.record('tools/nasm-download.json',dict(url=NASM_URL,bytes=total,sha256=sha(target),expected_bytes=NASM_SIZE,expected_sha256=NASM_SHA,trust=NASM_TRUST))
+        require(total==NASM_SIZE and sha(target)==NASM_SHA,'NASM pinned ZIP mismatch')
+        rows=self.zip_extract(target.read_bytes(),stage/'extract')
+        self.record('tools/nasm-zip-manifest.json',rows)
+        executables=[x for x in rows if pathlib.PurePosixPath(x['path']).name.lower()=='nasm.exe']
+        require(len(executables)==1,'NASM executable ambiguous')
+        p=stage/'extract'/executables[0]['path'];admission=self.admit_nasm(p)
+        licenses=[x for x in rows if pathlib.PurePosixPath(x['path']).name.lower() in ('license','license.txt','license.md')]
+        require(licenses,'NASM BSD license absent')
+        for i,row in enumerate(licenses):
+            notice=stage/'extract'/row['path'];raw=notice.read_text(encoding='utf-8')
+            require('Redistribution and use' in raw and 'THIS SOFTWARE' in raw,'NASM license contents')
+            self.text('tools/nasm-license-'+str(i)+'.txt',raw)
+        # The portable member is now admitted under the fixed D00 ZIP model.
+        # Keep this verified portable member; never switch to an installed copy here.
+        selected=p
+        self.nasm_provenance=dict(version='3.02',url=NASM_URL,zip_bytes=NASM_SIZE,zip_sha256=NASM_SHA,trust=NASM_TRUST,admission=admission,licenses=licenses)
+        self.record('tools/nasm-resolution.json',dict(selected=str(selected),provenance=self.nasm_provenance))
+        return selected
     def inventory(self):
-        found={};versions={};missing=[]
+        found={};versions={};missing=[];vs=None
+        self.record('tools/revision-regressions.json',tools_revision_regressions())
         cmd=pathlib.Path(self.env['SYSTEMROOT'])/'System32/cmd.exe'
         vswhere=pathlib.Path(self.env['PROGRAMFILES(X86)'])/'Microsoft Visual Studio/Installer/vswhere.exe'
         try:
@@ -88,10 +406,13 @@ class Builder:
             for k in ('CL','_CL_','LINK','_LINK_'):self.env.pop(k,None)
         except Exception as ex:self.errors.append('VS_SETUP: '+str(ex));missing.append('MSVC_ENVIRONMENT')
         for n in ('cl','link','lib','dumpbin','rc','mt','cmake','ninja','nasm'):
-            p=shutil.which(n+'.exe',path=self.env.get('PATH',''))
-            if not p:missing.append(n);found[n]={'status':'NOT_IDENTIFIED'};continue
+            found[n]={'status':'NOT_IDENTIFIED'}
             try:
+                p=self.choose_ninja(vs) if n=='ninja' else self.choose_nasm() if n=='nasm' else shutil.which(n+'.exe',path=self.env.get('PATH',''))
+                if not p:missing.append(n);continue
+                p=str(p)
                 found[n]=dict(status='FOUND',**self.identity(p));self.tools[n]=p
+                if n in ('ninja','nasm'):found[n]['provenance']=getattr(self,n+'_provenance')
                 if n in ('cl','link','lib','dumpbin','nasm'):
                     require(found[n].get('machine')=='0x8664','Not AMD64: '+n)
                 if n in ('cl','link','lib','dumpbin','rc','mt'):
@@ -103,7 +424,8 @@ class Builder:
                     if n=='nasm':
                         match=re.search(r'NASM version (\d+)\.(\d+)(?:\.(\d+))?',versions[n])
                         require(match is not None,'Unrecognized NASM version')
-                        require(tuple(int(v or 0) for v in match.groups())>=(2,13,0),'NASM below required 2.13')
+                        require(tuple(int(v or 0) for v in match.groups())==(3,2,0),'NASM version differs from admitted 3.02')
+                if n in ('ninja','nasm'):require(self.tool_file(p)['sha256']==found[n]['sha256'],'Tool changed during version query')
             except Exception as ex:
                 missing.append(n);found[n]['status']='IDENTIFICATION_FAILED';self.errors.append(n+': '+str(ex))
         found['python']=self.identity(sys.executable);versions['python']=sys.version
@@ -116,10 +438,9 @@ class Builder:
             for p in paths:inputs.append(self.identity(p))
         except Exception as ex:missing.append('SDK_INPUTS');self.errors.append(str(ex))
         environment={k:self.env.get(k.upper(),'') for k in ('VCToolsVersion','WindowsSDKVersion','VCToolsInstallDir','WindowsSdkDir','INCLUDE','LIB','PATH')}
-        # Only this run's private scratch path is normalized. Tool search paths are material.
-        environment={k:self.clean(v) for k,v in environment.items()}
         inv=dict(image_os=self.env.get('IMAGEOS'),image_version=self.env.get('IMAGEVERSION'),
                  arch=self.env.get('RUNNER_ARCH'),tools=found,versions=versions,sdk_inputs=inputs,environment=environment)
+        inv=normalize_inventory_paths(inv,str(self.root),str(pathlib.Path(self.env['RUNNER_TEMP'])/'TJ-NASM-3.02-001'))
         fingerprint=digest(canonical(inv).encode());self.record('inventory.json',dict(contract=inv,sha256=fingerprint,missing=missing,errors=self.errors))
         self.fingerprint=fingerprint
         return missing
