@@ -202,10 +202,20 @@ class Builder:
             require(kind in (0,stat.S_IFREG,stat.S_IFDIR) and not (i.external_attr&0x400),'ZIP link/reparse/special')
             require(not kind or (kind==stat.S_IFDIR)==directory,'ZIP type mismatch')
             # Unknown extra fields can encode Unix link/special metadata. Fail closed.
-            extra=i.extra
+            extra=i.extra;new_unix_seen=False
             while extra:
                 require(len(extra)>=4,'ZIP malformed extra');tag,length=struct.unpack_from('<HH',extra)
-                if diagnostic and not (length<=len(extra)-4 and tag in (0x5455,0x000a)):
+                valid=length<=len(extra)-4 and tag in (0x5455,0x000a)
+                if tag==0x7875:
+                    # D00 accepts ONLY the observed New Unix v1, UID32/GID32 layout.
+                    # Validate the complete field; never apply Unix ownership/mode.
+                    payload=extra[4:4+length]
+                    valid=not new_unix_seen and length==11 and len(payload)==11
+                    if valid:
+                        version,uid_size,_uid,gid_size,_gid=struct.unpack('<BBIBI',payload)
+                        valid=version==1 and uid_size==4 and gid_size==4
+                        new_unix_seen=valid
+                if diagnostic and not valid:
                     # Evidence only: retain the exact rejection and existing allowlist.
                     # ZipInfo.extra is central-directory metadata, not file payload.
                     self.record('tools/nasm-zip-rejected-extra.json',dict(
@@ -217,7 +227,7 @@ class Builder:
                         data_truncated=length>4096,extra_total_length=len(i.extra),
                         external_attr=f'0x{i.external_attr:08X}',create_system=i.create_system,
                         disposition='REJECTED_UNCHANGED_PENDING_D00_FORMAT_REVIEW'))
-                require(length<=len(extra)-4 and tag in (0x5455,0x000a),'ZIP unsupported extra/link metadata')
+                require(valid,'ZIP unsupported extra/link metadata')
                 extra=extra[4+length:]
             require(not i.flag_bits&1 and i.compress_type in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED),'ZIP encryption/compression')
             require(0<=i.file_size<=max_file and (not directory or i.file_size==0),'ZIP file size')
@@ -308,6 +318,46 @@ class Builder:
         results.append(dict(case='actual-hardlink-readback',result='PASS',st_nlink=2))
         # No deletion/cleanup: all synthetic evidence remains in the private scratch tree.
         self.record('tools/nasm-zip-synthetic.json',dict(result='PASS',cases=results,limitations='Reparse archive metadata tested; no privileged native junction creation or universal race/confinement claim'))
+    def zip_7875_synthetic(self,base):
+        """Separate 0x7875 tests; preserve the original ZIP20 and metadata12."""
+        base.mkdir();results=[];regular=stat.S_IFREG<<16
+        observed=bytes.fromhex('0104220300000484030000')
+        def field(data,length=None):
+            return struct.pack('<HH',0x7875,len(data) if length is None else length)+data
+        # Positive cases use complete ZIPs, CRC/decompression, real writes and readback.
+        for label,data in [('observed',observed),('other-uid-gid',struct.pack('<BBIBI',1,4,0,4,0xffffffff))]:
+            dest=base/label;dest.mkdir();buf=io.BytesIO()
+            with zipfile.ZipFile(buf,'w') as z:
+                i=zipfile.ZipInfo('fixture.txt');i.external_attr=regular;i.extra=field(data);z.writestr(i,b'synthetic-7875')
+            rows=self.zip_extract(buf.getvalue(),dest)
+            require(len(rows)==1 and (dest/'fixture.txt').read_bytes()==b'synthetic-7875','7875 positive readback')
+            results.append(dict(case=label,result='PASS',kind='INTEGRATED_ZIP_READBACK'))
+        # Plan-level malformed-metadata cases isolate our validation from zipfile's
+        # own eager rejection of corrupt extra fields. No extraction/write occurs.
+        def reject(label,extra,reason,attrs=regular):
+            dest=base/label;dest.mkdir();i=zipfile.ZipInfo('fixture.txt');i.external_attr=attrs;i.extra=extra
+            class MetadataOnly:
+                def infolist(self):return [i]
+            caught=None
+            try:self.zip_plan(MetadataOnly(),dest)
+            except RuntimeError as ex:caught=str(ex)
+            require(caught is not None and reason in caught and not any(dest.iterdir()),'7875 wrong/missing rejection: '+label)
+            results.append(dict(case=label,result='PASS',kind='METADATA_PLAN_REJECTION',rejection=caught))
+        invalid='unsupported extra/link metadata'
+        reject('unknown-version',field(bytes([2])+observed[1:]),invalid)
+        reject('uid-size',field(observed[:1]+bytes([8])+observed[2:]),invalid)
+        reject('gid-size',field(observed[:6]+bytes([8])+observed[7:]),invalid)
+        reject('truncated-data',field(observed[:-1],11),invalid)
+        reject('declared-length',field(observed,10),invalid)
+        reject('surplus-in-field',field(observed+b'\x00'),invalid)
+        reject('duplicate',field(observed)+field(observed),invalid)
+        reject('with-forbidden-field',field(observed)+struct.pack('<HH',0x000d,0),invalid)
+        reject('with-symlink',field(observed),'link/reparse/special',stat.S_IFLNK<<16)
+        # Trailing bytes cannot be silently discarded, even after a valid field.
+        reject('surplus-after-field',field(observed)+b'\x00','malformed extra')
+        require(len(results)==12,'7875 synthetic count')
+        self.record('tools/nasm-7875-synthetic.json',dict(result='PASS',count=12,cases=results,
+            limitations='2 integrated positives and10 metadata rejection units; no ownership changes, no native junction or universal confinement claim'))
     def nasm_imports(self,p):
         # Static PE import parsing; never loads the executable or an imported DLL.
         b=p.read_bytes();require(len(b)>=64 and b[:2]==b'MZ','NASM DOS header')
@@ -368,6 +418,7 @@ class Builder:
         require(not stage.exists(),'NASM staging already exists');stage.mkdir()
         for name in ('download','extract','evidence'):(stage/name).mkdir()
         self.zip_synthetic(stage/'evidence'/'synthetic')
+        self.zip_7875_synthetic(stage/'evidence'/'unix-7875-synthetic')
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self,*args):return None
         target=stage/'download/nasm-3.02-win64.zip';total=0;started=time.monotonic()
