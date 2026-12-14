@@ -62,8 +62,11 @@ def run(core_path, destination):
     matches=[start+i for i,l in enumerate(lines) if l.lstrip().startswith('expected=')]
     E.need(len(matches)==1,'Deterministic post-write activation unavailable')
     target_line=matches[0]
+    hard_hook_started=False
     def trace(frame,event,arg):
-        if frame.f_code is E.write_entries.__code__ and event=='line' and frame.f_lineno==target_line:
+        nonlocal hard_hook_started
+        if frame.f_code is E.write_entries.__code__ and event=='line' and frame.f_lineno==target_line and not hard_hook_started:
+            hard_hook_started=True
             f=hard/P/'ok.txt';E.safe_chain(f)
             st=f.stat();E.need(st.st_nlink==1 and E.sha(f)==before,'Fixture preparation identity')
             E.need(not peer.exists() and peer.parent==root,'Hardlink endpoint outside fixture')
