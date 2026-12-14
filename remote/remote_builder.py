@@ -184,7 +184,7 @@ class Builder:
         require(selected is not None,'Real Ninja not identified in approved candidates')
         self.ninja_provenance=rows[-1]['provenance']
         return selected
-    def zip_plan(self,z,dest,max_count=256,max_file=16*1024*1024,max_total=32*1024*1024):
+    def zip_plan(self,z,dest,max_count=256,max_file=16*1024*1024,max_total=32*1024*1024,diagnostic=False):
         infos=z.infolist();require(0<len(infos)<=max_count,'ZIP count limit')
         rows=[];seen={};spellings={};total=0
         for i in infos:
@@ -205,6 +205,18 @@ class Builder:
             extra=i.extra
             while extra:
                 require(len(extra)>=4,'ZIP malformed extra');tag,length=struct.unpack_from('<HH',extra)
+                if diagnostic and not (length<=len(extra)-4 and tag in (0x5455,0x000a)):
+                    # Evidence only: retain the exact rejection and existing allowlist.
+                    # ZipInfo.extra is central-directory metadata, not file payload.
+                    self.record('tools/nasm-zip-rejected-extra.json',dict(
+                        source='ZIP central directory / ZipInfo.extra',entry=i.filename,
+                        field_offset=len(i.extra)-len(extra),identifier=f'0x{tag:04X}',
+                        declared_length=length,available_bytes=len(extra)-4,
+                        header_hex=extra[:4].hex().upper(),
+                        data_hex=extra[4:4+min(length,4096)].hex().upper(),
+                        data_truncated=length>4096,extra_total_length=len(i.extra),
+                        external_attr=f'0x{i.external_attr:08X}',create_system=i.create_system,
+                        disposition='REJECTED_UNCHANGED_PENDING_D00_FORMAT_REVIEW'))
                 require(length<=len(extra)-4 and tag in (0x5455,0x000a),'ZIP unsupported extra/link metadata')
                 extra=extra[4+length:]
             require(not i.flag_bits&1 and i.compress_type in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED),'ZIP encryption/compression')
@@ -227,7 +239,7 @@ class Builder:
     def zip_extract(self,blob,dest):
         self.E.check_empty(dest)
         with zipfile.ZipFile(io.BytesIO(blob)) as z:
-            plan,total=self.zip_plan(z,dest)
+            plan,total=self.zip_plan(z,dest,diagnostic=True)
             # Validate CRC and all bounded decompressed bytes before the first write.
             payload=[]
             for i,p,d in plan:
