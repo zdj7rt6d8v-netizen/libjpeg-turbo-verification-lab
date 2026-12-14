@@ -88,6 +88,187 @@ def tools_revision_regressions():
                                   'sdk-path-drift','PATH-drift','accredited-reuse','unaccredited-acquire','absent-acquire','accreditation-size-mismatch'],
                 limitations='Pure metadata regressions; no tool executed, no download. ZIP20 remain separate.')
 
+
+# PASO29: deliberately bounded Windows command grammar; never executes commands.
+GRAPH_SCHEMA='TJ_GRAPH_MSVC_RSP_V2'
+def win_tokens(text):
+    require(isinstance(text,str) and text and len(text)<=1024*1024,'Invalid command length')
+    require(not any(ord(c)<32 and c!='\t' for c in text),'Control character in command')
+    require(not any(c in text for c in '&|<>^%!'),'Unsupported shell syntax')
+    out=[];token=[];quoted=False;active=False;i=0
+    while i<len(text):
+        c=text[i]
+        if c in ' \t' and not quoted:
+            if active:out.append(''.join(token));token=[];active=False
+            i+=1;continue
+        if c=='\\':
+            j=i
+            while j<len(text) and text[j]=='\\':j+=1
+            n=j-i
+            if j<len(text) and text[j]=='"':
+                require(n%2==0,'Literal/escaped quote unsupported')
+                token.extend('\\'*(n//2));quoted=not quoted;active=True;i=j+1
+            else:token.extend('\\'*n);active=True;i=j
+            continue
+        if c=='"':
+            require(not (quoted and i+1<len(text) and text[i+1]=='"'),'Doubled quote unsupported')
+            quoted=not quoted;active=True;i+=1;continue
+        token.append(c);active=True;i+=1
+    require(not quoted,'Unclosed quote')
+    if active:out.append(''.join(token))
+    require(out and all(out),'Empty argument')
+    return out
+
+def win_key(value):
+    # Lexical identity only. Actual tools/ancestors are verified by inventory/core.
+    p=pathlib.PureWindowsPath(value)
+    require(p.is_absolute() and not str(p).startswith('\\\\'),'Nonlocal/nonabsolute path')
+    require(not any(x in ('.','..') or ':' in x or x.endswith((' ','.')) for x in p.parts[1:]),
+            'Ambiguous Windows path')
+    return str(p).casefold()
+
+def graph_path(value,root,suffix=None,allow_root=False):
+    require(value and not value.startswith(('@','-')),'Opaque RSP or invalid path')
+    p=pathlib.PureWindowsPath(value);base=pathlib.PureWindowsPath(root)
+    require(not p.drive or p.is_absolute(),'Drive-relative path')
+    require(not p.root or p.is_absolute(),'Root-relative path')
+    require(not any(x=='..' for x in p.parts),'Path traversal')
+    p=p if p.is_absolute() else base/p
+    k=win_key(str(p));b=win_key(str(base))
+    require(k.startswith(b+'\\') or (allow_root and k==b),'Path outside authorized root')
+    if suffix:require(k.endswith(suffix),'Unexpected file type')
+    return k
+
+def tool_matches(value,name,tools):
+    allowed=[tools[name]]+tools.get('_aliases',{}).get(name,[])
+    return win_key(value) in [win_key(x) for x in allowed]
+
+def graph_command(line,tools):
+    # Accept only the exact CMake LIB wrapper observed in the approved graph.
+    m=re.fullmatch(r'(?is)("[^"]+"|\S+)\s+/C\s+"cd \. && (.+) && cd \."',line)
+    if m:
+        shell=win_tokens(m.group(1))
+        require(len(shell)==1 and tool_matches(shell[0],'cmd',tools),'Unapproved command shell')
+        args=win_tokens(m.group(2))
+        require(tool_matches(args[0],'lib',tools),'Wrapper not a LIB command')
+        return 'LIB',args
+    args=win_tokens(line)
+    matched=[kind for kind,name in (('C','cl'),('NASM','nasm'),('LIB','lib'))
+             if tool_matches(args[0],name,tools)]
+    require(len(matched)==1,'Unapproved/ambiguous executable')
+    return matched[0],args
+
+def audit_compile(kind,args,build,source):
+    require(kind in ('C','NASM'),'Not a compilation')
+    flags=[];inputs=[];outputs=[];i=1;fmt=[];compile_only=0
+    while i<len(args):
+        a=args[i]
+        require(not a.startswith('@'),'Opaque compilation response file')
+        if kind=='C':
+            if a.startswith(('/','-')):
+                f=a[1:];flags.append(f)
+                if f in ('MD','guard:cf','nologo','O2','Ob2','showIncludes','FS'):
+                    pass
+                elif f=='c':compile_only+=1
+                elif f.startswith('D'):
+                    require(re.fullmatch(r'[A-Za-z_]\w*(?:=[A-Za-z0-9_.,+-]+)?',f[1:]) is not None,
+                            'Unsupported macro')
+                elif f.startswith('I'):
+                    q=f[1:]
+                    # Includes are confined to build or authenticated source.
+                    try:graph_path(q,build,allow_root=True)
+                    except RuntimeError:graph_path(q,source,allow_root=True)
+                elif f.startswith('Fo'):outputs.append(graph_path(f[2:],build,'.obj'))
+                elif f.startswith('Fd'):graph_path(f[2:],build)
+                else:raise RuntimeError('Unsupported/incompatible C option: '+f)
+            else:inputs.append(graph_path(a,source,'.c'))
+        else:
+            if a in ('-f','-o','-MD','-MT'):
+                require(i+1<len(args),'Missing NASM option value')
+                i+=1;v=args[i]
+                if a=='-f':fmt.append(v)
+                elif a=='-o':outputs.append(graph_path(v,build,'.obj'))
+                elif a=='-MD':graph_path(v,build,'.d')
+                else:graph_path(v,build,'.obj')
+            elif a.startswith('-I'):
+                q=a[2:]
+                try:graph_path(q,build,allow_root=True)
+                except RuntimeError:graph_path(q,source,allow_root=True)
+            elif a.startswith('-D'):
+                require(re.fullmatch(r'[A-Za-z_]\w*(?:=[A-Za-z0-9_.,+-]+)?',a[2:]) is not None,
+                        'Unsupported NASM macro')
+            elif a.startswith(('/','-')):raise RuntimeError('Unsupported NASM option')
+            else:inputs.append(graph_path(a,source,'.asm'))
+        i+=1
+    if kind=='C':
+        # No case-folding of compiler options. Reject contradictions in any order.
+        require(flags.count('MD')==1,'C unit without unique Release MD')
+        require(flags.count('guard:cf')==1,'C unit without unique CFG')
+        require(compile_only==1,'C unit not compile-only')
+    else:require(fmt==['win64'],'ASM unit without unique win64')
+    require(len(inputs)==1 and len(outputs)==1,'Ambiguous compilation input/output')
+    return dict(kind=kind,input=inputs[0],output=outputs[0],arguments=args)
+
+def audit_lib(args,build,objects,expanded=None):
+    # Explicit, exact allowlist; no external libraries, flags or nested responses.
+    require(args[1:3]==['/nologo','/machine:x64'],'Unexpected LIB options')
+    require(len(args)>=5 and args[3]=='/out:turbojpeg-static.lib','Unexpected archive destination')
+    destination=graph_path(args[3][5:],build,'.lib')
+    tail=args[4:];rsp=None
+    if any(x.startswith('@') for x in tail):
+        require(len(tail)==1 and tail[0].startswith('@'),'Mixed or multiple RSP')
+        rsp=graph_path(tail[0][1:],build,'.rsp')
+        require(rsp==graph_path('CMakeFiles/turbojpeg-static.rsp',build,'.rsp'),'Unexpected RSP path')
+        require(expanded is not None and expanded[:4]==args[:4],'RSP expansion unavailable/altered prefix')
+        tail=expanded[4:]
+    else:require(expanded is None or expanded==args,'Unexpected archive command change')
+    require(tail and not any(x.startswith(('@','/','-')) for x in tail),'Nested RSP or archive option')
+    members=[graph_path(x,build,'.obj') for x in tail]
+    require(len(members)==len(set(members)),'Duplicate archive member')
+    require(len(objects)==len(set(objects)) and set(members)==set(objects),'Archive object set mismatch')
+    return dict(destination=destination,rsp=rsp,effective_members=members,effective_arguments=expanded or args)
+
+def audit_target_graph(graph,raw_db,expanded_db,tools,build,source):
+    require(isinstance(raw_db,list) and isinstance(expanded_db,list),'Missing target databases')
+    def rows(db):
+        out={}
+        for r in db:
+            require(isinstance(r,dict) and all(isinstance(r.get(k),str) for k in ('directory','command','file','output')),
+                    'Malformed compilation database')
+            require(win_key(r['directory'])==win_key(build),'Unexpected compilation directory')
+            if not r['command']:continue
+            output=graph_path(r['output'],build)
+            require(output not in out,'Duplicate target output')
+            out[output]=r
+        return out
+    raw=rows(raw_db);expanded=rows(expanded_db)
+    require(raw.keys()==expanded.keys(),'Target expansion output drift')
+    lines=graph.splitlines()
+    require(lines and all(x.strip() for x in lines),'Empty target command')
+    require(sorted(lines)==sorted(r['command'] for r in raw.values()),'Graph/database mismatch')
+    units=[];archives=[];objects=[];seen=set()
+    for line in lines:
+        matches=[(k,r) for k,r in raw.items() if r['command']==line]
+        require(len(matches)==1,'Ambiguous graph command')
+        key,row=matches[0];ex=expanded[key];seen.add(key)
+        require(row['file']==ex['file'],'Expansion input drift')
+        kind,args=graph_command(line,tools)
+        if kind in ('C','NASM'):
+            require(row['command']==ex['command'],'Compilation RSP not supported')
+            unit=audit_compile(kind,args,build,source)
+            require(unit['output']==key,'Compile output/database mismatch')
+            require(graph_path(row['file'],source)==unit['input'],'Compile input/database mismatch')
+            units.append(unit);objects.append(unit['output'])
+        else:archives.append((key,args,ex['command']))
+    require(len(seen)==len(raw) and len(archives)==1 and
+            any(x['kind']=='C' for x in units) and any(x['kind']=='NASM' for x in units),'Incomplete target graph')
+    key,args,line=archives[0];kind,exargs=graph_command(line,tools)
+    require(kind=='LIB','Expanded command is not LIB')
+    archive=audit_lib(args,build,objects,exargs)
+    require(archive['destination']==key,'Archive output/database mismatch')
+    return dict(schema=GRAPH_SCHEMA,units=units,archive=archive,
+                raw_target_database=raw_db,expanded_target_database=expanded_db)
+
 class Builder:
     def __init__(self):
         self.script=pathlib.Path(__file__).parent
@@ -548,6 +729,22 @@ class Builder:
                 p=pathlib.Path(d)/n;self.E.safe_chain(p);s=p.stat();require(s.st_nlink==1,'Source hardlink')
                 rows.append(dict(path=p.relative_to(source).as_posix(),bytes=s.st_size,sha256=sha(p)))
         return sorted(rows,key=lambda x:x['path'])
+    def graph_tools(self):
+        # CMake can spell inventory tools using verified DOS 8.3 aliases.
+        import ctypes
+        tools=dict(self.tools,cmd=str(pathlib.Path(self.env['SYSTEMROOT'])/'System32/cmd.exe'))
+        tools['_aliases']={};tools['_identities']={}
+        inventory=json.loads((self.out/'inventory.json').read_text(encoding='utf-8'))['tools']
+        short=ctypes.WinDLL('kernel32',use_last_error=True).GetShortPathNameW
+        short.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_uint32];short.restype=ctypes.c_uint32
+        for name in ('cl','nasm','lib','cmd'):
+            p=tools[name];identity=self.identity(p) if name=='cmd' else self.tool_file(p)
+            require(identity.get('machine')=='0x8664' and identity.get('optional_magic')=='0x20b','Graph tool not AMD64')
+            if name!='cmd':require(identity['sha256']==inventory[name]['sha256'] and identity['bytes']==inventory[name]['bytes'],'Inventory tool identity drift')
+            buffer=ctypes.create_unicode_buffer(32768);n=short(p,buffer,len(buffer))
+            require(0<n<len(buffer) and os.path.samefile(p,buffer.value),'Unverified short tool alias')
+            tools['_aliases'][name]=[buffer.value];tools['_identities'][name]=identity
+        return tools
     def configure(self):
         archive=self.download();data=self.E.read_gzip(archive.read_bytes());dest=self.root/'source';dest.mkdir();self.E.check_empty(dest)
         with tarfile.open(fileobj=io.BytesIO(data),mode='r:') as tf:
@@ -567,29 +764,33 @@ class Builder:
         for k,v in opts.items():
             if k.endswith('_INIT') or k in ('CMAKE_RC_COMPILER','CMAKE_MT'):continue
             require(re.search(r'^'+re.escape(k)+r':[^=]+='+re.escape(v)+r'\s*$',cache,re.M),'Effective cache mismatch: '+k)
+        # Preserve rules BEFORE any graph audit can fail. No compiler/archive launch.
+        for name,p in [('build.ninja',self.build/'build.ninja'),('rules.ninja',self.build/'CMakeFiles/rules.ninja')]:
+            self.E.safe_chain(p);require(p.is_file() and p.stat().st_nlink==1,'Unsafe Ninja evidence')
+            self.text(name,p.read_text(encoding='utf-8'))
+        tools=self.graph_tools()
         graph=self.command([self.tools['ninja'],'-C',self.build,'-t','commands','turbojpeg-static'])
-        compdb=self.command([self.tools['ninja'],'-C',self.build,'-t','compdb','-x'])
-        self.text('compile-commands-expanded.json',compdb)
         normalized=self.clean(graph).replace('\r\n','\n');self.text('graph.txt',normalized)
-        units=[];archives=[]
-        for line in graph.splitlines():
-            lower=line.lower()
-            if '.c' in lower and re.search(r'cl(?:\.exe)?[" ]',lower):
-                require(re.search(r'(?i)(?:^|\s)/MD(?:\s|$)',line),'C unit without Release /MD')
-                require('/guard:cf' in lower,'C unit without CFG')
-                require(not re.search(r'(?i)(?:^|\s)/(?:MTd?|MDd|GL|LTCG)(?:\s|$)',line),'Incompatible C flags')
-                require(not re.search(r'(?i)/guard:cf[-]|/guard:cf,nochecks',line),'CFG weakening')
-                units.append(dict(kind='C',command=self.clean(line)))
-            elif 'nasm' in lower:
-                require(re.search(r'(?i)-f\s+win64\b',line),'ASM unit without win64')
-                units.append(dict(kind='NASM',command=self.clean(line)))
-            elif re.search(r'(?i)\blib\.exe\b',line):archives.append(self.clean(line))
-            else:raise RuntimeError('Unclassified target command: review required')
-        require(any(x['kind']=='C' for x in units) and any(x['kind']=='NASM' for x in units) and len(archives)==1,'Incomplete target graph')
-        self.graph_hash=digest(normalized.encode());self.record('graph-review.json',dict(sha256=self.graph_hash,units=units,archive_commands=archives,acceptance='PENDING_D00'))
-        # Preserve the complete Ninja rules for D00 review, including archive RSP_CONTENT.
-        self.text('build.ninja',(self.build/'build.ninja').read_text())
-        self.text('rules.ninja',(self.build/'CMakeFiles/rules.ninja').read_text())
+        raw_text=self.command([self.tools['ninja'],'-C',self.build,'-t','compdb-targets','turbojpeg-static.lib'])
+        self.text('target-commands-raw.json',raw_text)
+        expanded_text=self.command([self.tools['ninja'],'-C',self.build,'-t','compdb-targets','-x','turbojpeg-static.lib'])
+        self.text('target-commands-expanded.json',expanded_text)
+        contract=audit_target_graph(graph,json.loads(raw_text),json.loads(expanded_text),
+                                    tools,str(self.build),str(self.source))
+        contract.update(tools=tools,ninja_rules={
+            name:(self.out/name).read_text(encoding='utf-8') for name in ('build.ninja','rules.ninja')})
+        def normalize(value):
+            if isinstance(value,dict):return {k:normalize(v) for k,v in value.items()}
+            if isinstance(value,list):return [normalize(v) for v in value]
+            return self.clean(value) if isinstance(value,str) else value
+        contract=normalize(contract)
+        self.graph_hash=digest(canonical(contract).encode('utf-8'))
+        self.record('graph-contract.json',contract)
+        self.record('archive-response-review.json',contract['archive'])
+        self.record('graph-review.json',dict(schema=GRAPH_SCHEMA,sha256=self.graph_hash,
+                    graph_text_sha256=digest(normalized.encode('utf-8')),acceptance='PENDING_D00',
+                    counts={kind:sum(u['kind']==kind for u in contract['units']) for kind in ('C','NASM')},
+                    archive_commands=1,response_integrity='INCLUDED_IN_CANONICAL_CONTRACT'))
     def compile(self):
         self.command([self.tools['cmake'],'--build',self.build,'--target','turbojpeg-static','--parallel','2'],timeout=900)
         lib=self.build/'turbojpeg-static.lib';self.E.safe_chain(lib);require(lib.is_file(),'Library absent')
