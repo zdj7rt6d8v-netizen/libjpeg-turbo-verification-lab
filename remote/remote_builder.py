@@ -730,15 +730,36 @@ class Builder:
                 rows.append(dict(path=p.relative_to(source).as_posix(),bytes=s.st_size,sha256=sha(p)))
         return sorted(rows,key=lambda x:x['path'])
     def graph_tools(self):
-        # CMake can spell inventory tools using verified DOS 8.3 aliases.
+        # Inventory exports an envelope; graph evidence consumes contract.tools.
         import ctypes
+        require(isinstance(self.tools,dict) and all(
+            isinstance(self.tools.get(k),str) and self.tools[k] and '\0' not in self.tools[k]
+            for k in ('cl','nasm','lib')),'Graph tool paths incomplete')
         tools=dict(self.tools,cmd=str(pathlib.Path(self.env['SYSTEMROOT'])/'System32/cmd.exe'))
         tools['_aliases']={};tools['_identities']={}
-        inventory=json.loads((self.out/'inventory.json').read_text(encoding='utf-8'))['tools']
+        document=json.loads((self.out/'inventory.json').read_text(encoding='utf-8'))
+        require(isinstance(document,dict) and isinstance(document.get('contract'),dict),
+                'Inventory contract missing/invalid')
+        inventory=document['contract'].get('tools')
+        require(isinstance(inventory,dict),'Inventory tools missing/invalid')
+        for name in ('cl','nasm','lib'):
+            item=inventory.get(name)
+            require(isinstance(item,dict),'Inventory required tool missing/invalid: '+name)
+            require(item.get('status')=='FOUND' and type(item.get('bytes')) is int and item['bytes']>0
+                    and isinstance(item.get('sha256'),str)
+                    and re.fullmatch(r'[0-9A-F]{64}',item['sha256']) is not None
+                    and isinstance(item.get('path'),str) and bool(item['path'])
+                    and not any(ord(c)<32 for c in item['path'])
+                    and item.get('machine')=='0x8664' and item.get('optional_magic')=='0x20b',
+                    'Inventory tool identity invalid: '+name)
         short=ctypes.WinDLL('kernel32',use_last_error=True).GetShortPathNameW
         short.argtypes=[ctypes.c_wchar_p,ctypes.c_wchar_p,ctypes.c_uint32];short.restype=ctypes.c_uint32
         for name in ('cl','nasm','lib','cmd'):
             p=tools[name];identity=self.identity(p) if name=='cmd' else self.tool_file(p)
+            require(isinstance(identity,dict) and type(identity.get('bytes')) is int and identity['bytes']>0
+                    and isinstance(identity.get('sha256'),str)
+                    and re.fullmatch(r'[0-9A-F]{64}',identity['sha256']) is not None,
+                    'Graph tool identity invalid')
             require(identity.get('machine')=='0x8664' and identity.get('optional_magic')=='0x20b','Graph tool not AMD64')
             if name!='cmd':require(identity['sha256']==inventory[name]['sha256'] and identity['bytes']==inventory[name]['bytes'],'Inventory tool identity drift')
             buffer=ctypes.create_unicode_buffer(32768);n=short(p,buffer,len(buffer))
