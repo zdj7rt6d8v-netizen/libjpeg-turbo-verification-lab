@@ -269,6 +269,192 @@ def audit_target_graph(graph,raw_db,expanded_db,tools,build,source):
     return dict(schema=GRAPH_SCHEMA,units=units,archive=archive,
                 raw_target_database=raw_db,expanded_target_database=expanded_db)
 
+
+CANONICAL_REPRESENTATION='TJ_GRAPH_CANONICAL_V1'
+def canonical_graph_contract(contract,lab_root,nasm_root):
+    """Bounded representation conversion only. No filesystem/process operations."""
+    require(isinstance(contract,dict) and contract.get('schema')==GRAPH_SCHEMA,'Unsupported graph schema')
+    require(contract.get('canonical_representation',CANONICAL_REPRESENTATION)==CANONICAL_REPRESENTATION,
+            'Unknown canonical representation')
+    roots=[]
+    for label,value in (('@LAB@',str(lab_root)),('@NASM@',str(nasm_root))):
+        require(value.isascii() and not any(c in value for c in '\0\r\n"$@'),'Ambiguous normalization root')
+        require(not any(x in ('.','..') for x in re.split(r'[\\/]',value)),'Root traversal')
+        key=win_key(value).replace('\\','/').rstrip('/')
+        roots.append((label,key))
+    require(not any(a==b or a.startswith(b+'/') or b.startswith(a+'/')
+                    for i,(_,a) in enumerate(roots) for j,(_,b) in enumerate(roots) if i!=j),'Overlapping roots')
+    def root_pattern(root):
+        parts=root.split('/')
+        def part(s):
+            return ''.join(r'(?:\$ | )' if c==' ' else re.escape(c) for c in s)
+        return re.escape(parts[0][0])+r'(?:\$:|:)'+r'[\\/]'+r'[\\/]'.join(part(x) for x in parts[1:])
+    physical=[(label,re.compile(root_pattern(root),re.I)) for label,root in roots]
+    def has_root(s):
+        return any(p.search(s) for _,p in physical) or re.search(r'(?i)@(LAB|NASM)@',s) is not None
+    def suffix_path(s):
+        require(s.isascii() and not any(ord(c)<32 or c in ':*?"<>|' for c in s),'Ambiguous path suffix')
+        require(not re.search(r'(?i)@(LAB|NASM)@',s),'Nested canonical token')
+        parts=re.split(r'[\\/]',s)
+        require(not any(x in ('.','..') or x.endswith((' ','.')) for x in parts if x),'Ambiguous/traversal path')
+        # Empty interior components are not silently collapsed.
+        require(not re.search(r'[\\/]{2}',s),'Repeated path separator')
+        return s.replace('\\','/').lower()
+    def path(s):
+        require(isinstance(s,str) and not any(ord(c)<32 for c in s),'Invalid path value')
+        norm=s.replace('\\','/')
+        if re.match(r'(?i)^@(LAB|NASM)@',norm):
+            m=re.match(r'^(@LAB@|@NASM@)(?=/|$)',norm)
+            require(m is not None,'Manipulated canonical token')
+            return m.group(1)+suffix_path(norm[len(m.group(1)):])
+        require(not re.search(r'(?i)@(LAB|NASM)@',s),'Unexpected canonical token position')
+        lower=norm.lower()
+        for label,root in roots:
+            if lower.startswith(root):
+                tail=norm[len(root):]
+                require(not tail or tail.startswith('/'),'Root-prefix lookalike')
+                return label+suffix_path(tail)
+        # External and relative paths are material and remain byte-for-byte.
+        require(not re.search(r'(?i)(?:^|[\\/])tj-public-\d+-\d+(?=[\\/]|$)',s),'Unauthorized temporary root')
+        require(not any(x in ('.','..') for x in re.split(r'[\\/]',s)),'Path traversal')
+        return s
+    def argument(s):
+        require(isinstance(s,str),'Invalid argument')
+        if s.startswith(('@LAB@','@NASM@')) or re.match(r'^[A-Za-z]:[\\/]',s):
+            return path(s)
+        for prefix in ('/Fo','-Fo','/Fd','-Fd','/I','-I'):
+            if s.startswith(prefix):
+                return prefix+path(s[len(prefix):])
+        require(not has_root(s),'Unhandled rooted argument')
+        return s
+    def arguments(value):
+        require(isinstance(value,list) and all(isinstance(s,str) for s in value),'Invalid arguments')
+        return [argument(s) for s in value]
+    def command(s):
+        require(isinstance(s,str),'Invalid command')
+        wrapper=re.fullmatch(r'(?is)("[^"]+"|\S+)\s+/C\s+"cd \. && (.+) && cd \."',s)
+        if wrapper:
+            exe=win_tokens(wrapper.group(1))
+            require(len(exe)==1,'Ambiguous shell executable')
+            return subprocess.list2cmdline([argument(exe[0])])+' /C "cd . && '+command(wrapper.group(2))+' && cd ."'
+        return subprocess.list2cmdline(arguments(win_tokens(s)))
+    def ninja_decode(s):
+        out=[];i=0
+        while i<len(s):
+            if s[i]=='$':
+                require(i+1<len(s) and s[i+1] in '$ :','Unresolved Ninja escape in rooted path')
+                out.append(s[i+1]);i+=2
+            else:out.append(s[i]);i+=1
+        return ''.join(out)
+    def ninja_encode(s):
+        return s.replace('$','$$').replace(' ','$ ').replace(':','$:')
+    patterns=physical+[(label,re.compile(re.escape(label))) for label,_ in roots]
+    def jsimdcfg_redirect(line,start,label,edge_context):
+        # Text-only exception for the single reviewed Ninja command/edge.
+        # This does not authorize shell execution or general redirection.
+        if not(edge_context and label=='@LAB@' and start>0 and line[start-1]=='>'):
+            return False
+        text=line.rstrip('\r\n')
+        for root_label,pattern in physical:
+            text=pattern.sub(lambda match:root_label,text)
+        return text in ("  COMMAND = C:\\Windows\\system32\\cmd.exe /C \"cd /D @LAB@\\build\\simd && \"C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\MSVC\\14.44.35207\\bin\\HostX64\\x64\\cl.exe\" -Wall -Werror -E -I@LAB@/build @LAB@/source/libjpeg-turbo-3.2.1/simd/nasm/jsimdcfg.inc.h | grep -E \"'^[;%]|^ %'\" | sed 's%_cpp_protection_%%' | sed 's@% define@%define@g' >@LAB@/source/libjpeg-turbo-3.2.1/simd/nasm/jsimdcfg.inc\"",
+                        "  COMMAND = C:\\Windows\\system32\\cmd.exe /C \"cd /D @LAB@/build/simd && \"C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\MSVC\\14.44.35207\\bin\\HostX64\\x64\\cl.exe\" -Wall -Werror -E -I@LAB@/build @LAB@/source/libjpeg-turbo-3.2.1/simd/nasm/jsimdcfg.inc.h | grep -E \"'^[;%]|^ %'\" | sed 's%_cpp_protection_%%' | sed 's@% define@%define@g' >@LAB@/source/libjpeg-turbo-3.2.1/simd/nasm/jsimdcfg.inc\"")
+    def ninja_line(line,jsimdcfg_edge=False):
+        # CMake INCLUDES is Windows argv carried in a Ninja variable.
+        inc=re.fullmatch(r'(\s*INCLUDES\s*=\s*)(.*)',line)
+        if inc and has_root(inc.group(2)):
+            return inc.group(1)+command(ninja_decode(inc.group(2))).replace('$','$$')
+        command_context=re.match(r'\s*(?:COMMAND|command)\s*=',line) is not None
+        replacements=[]
+        for label,pattern in patterns:
+            for m in pattern.finditer(line):
+                start=m.start()
+                prefix=line[:start]
+                cmake_path=(command_context and re.search(r'(?:^|[\s"])-(?:S|B)$',prefix) is not None)
+                source_dir=(command_context and re.search(r'(?:^|[\s"])-DSOURCE_DIR=$',prefix) is not None
+                            and re.search(r'(?i)cmake\.exe(?:[" ]|$)',prefix) is not None)
+                launcher=(command_context and prefix.endswith('${LAUNCHER}${CODE_CHECK}'))
+                require(start==0 or line[start-1].isspace() or line[start-1]=='"' or cmake_path or source_dir or launcher or
+                        jsimdcfg_redirect(line,start,label,jsimdcfg_edge) or
+                        re.search(r'(?:^|[\s"])[/-](?:I|Fo|Fd)$',prefix) is not None,
+                        'Ambiguous Ninja path boundary')
+                quoted=start>0 and line[start-1]=='"'
+                raw=m.group(0)
+                require(quoted or not re.search(r'(?<!\$) ',raw),'Unescaped Ninja root space')
+                i=m.end();tail=[]
+                while i<len(line):
+                    c=line[i]
+                    if c=='"':break
+                    if c in '\r\n\t|:' or (c==' ' and not(quoted and command_context)):break
+                    if c=='$':
+                        require(i+1<len(line) and line[i+1] in '$ :','Unresolved Ninja variable in rooted path')
+                        tail.append(line[i:i+2]);i+=2;continue
+                    tail.append(c);i+=1
+                value=path(ninja_decode(raw+''.join(tail)))
+                if quoted and command_context:
+                    require(i<len(line) and line[i]=='"','Unclosed quoted Ninja command path')
+                    replacements.append((start-1,i+1,subprocess.list2cmdline([value]).replace('$','$$')))
+                else:replacements.append((start,i,ninja_encode(value)))
+        replacements.sort()
+        result=[];end=0
+        for a,b,value in replacements:
+            require(a>=end,'Overlapping Ninja path matches')
+            result.append(line[end:a]);result.append(value);end=b
+        result.append(line[end:])
+        return ''.join(result)
+    def ninja(s):
+        require(isinstance(s,str),'Invalid Ninja rules')
+        reviewed_edge="build simd\\CMakeFiles\\jsimdcfg | ${cmake_ninja_workdir}simd\\CMakeFiles\\jsimdcfg: CUSTOM_COMMAND"
+        result=[];edge_context=False
+        for line in s.splitlines(keepends=True):
+            if line.startswith('build '):
+                edge_context=line.rstrip('\r\n')==reviewed_edge
+            elif not line.startswith((' ','\t')):
+                edge_context=False
+            result.append(ninja_line(line,edge_context))
+        return ''.join(result)
+    path_keys={'input','output','destination','rsp','path','directory','file'}
+    def walk(value,loc=()):
+        key=loc[-1] if loc else None
+        if isinstance(value,dict):
+            require(all(isinstance(k,str) and not has_root(k) and
+                        re.search(r'(?i)tj-public-\d+-\d+',k) is None for k in value),'Volatile/invalid JSON key')
+            return {k:walk(v,loc+(k,)) for k,v in value.items()}
+        if isinstance(value,list):
+            if key in ('arguments','effective_arguments'):return arguments(value)
+            if key=='effective_members':return [path(s) for s in value]
+            if len(loc)>=2 and loc[:2]==('tools','_aliases'):return [path(s) for s in value]
+            return [walk(v,loc+(i,)) for i,v in enumerate(value)]
+        if isinstance(value,str):
+            if loc and loc[0]=='ninja_rules':return ninja(value)
+            if key=='command':return command(value)
+            if key in path_keys or (len(loc)==2 and loc[0]=='tools'):return path(value)
+            require(not has_root(value),'Unhandled rooted field: '+str(loc))
+        return value
+    result=walk(contract)
+    result['canonical_representation']=CANONICAL_REPRESENTATION
+    # Representation invariants: do not merge objects/members or reorder them.
+    for key in ('units','raw_target_database','expanded_target_database'):
+        require(isinstance(contract.get(key),list) and len(result[key])==len(contract[key]),'Graph population changed')
+    units=result['units'];archive=result.get('archive')
+    require(isinstance(archive,dict) and isinstance(archive.get('effective_members'),list),'Archive absent')
+    outputs=[u['output'] for u in units];members=archive['effective_members']
+    require(len(outputs)==len(set(outputs)) and len(members)==len(set(members)),'Normalization collision/duplicate')
+    require(set(outputs)==set(members),'Normalized object/member mismatch')
+    def residual(v):
+        if isinstance(v,dict):
+            for x in v.values():residual(x)
+        elif isinstance(v,list):
+            for x in v:residual(x)
+        elif isinstance(v,str):
+            require(not any(p.search(v) for _,p in physical),'Residual physical root')
+            require(re.search(r'(?i)tj-public-\d+-\d+',v) is None,'Residual unauthorized volatile reference')
+            for m in re.finditer(r'(?i)@(LAB|NASM)@',v):
+                require(m.group(0) in ('@LAB@','@NASM@'),'Manipulated token case')
+                require(m.end()==len(v) or v[m.end()] in '/" \t\r\n','Manipulated token boundary')
+    residual(result)
+    return result
+
 class Builder:
     def __init__(self):
         self.script=pathlib.Path(__file__).parent
@@ -800,11 +986,8 @@ class Builder:
                                     tools,str(self.build),str(self.source))
         contract.update(tools=tools,ninja_rules={
             name:(self.out/name).read_text(encoding='utf-8') for name in ('build.ninja','rules.ninja')})
-        def normalize(value):
-            if isinstance(value,dict):return {k:normalize(v) for k,v in value.items()}
-            if isinstance(value,list):return [normalize(v) for v in value]
-            return self.clean(value) if isinstance(value,str) else value
-        contract=normalize(contract)
+        contract=canonical_graph_contract(contract,str(self.root),
+                    str(pathlib.Path(self.env['RUNNER_TEMP'])/'TJ-NASM-3.02-001'))
         self.graph_hash=digest(canonical(contract).encode('utf-8'))
         self.record('graph-contract.json',contract)
         self.record('archive-response-review.json',contract['archive'])
