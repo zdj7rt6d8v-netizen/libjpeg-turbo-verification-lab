@@ -1,0 +1,201 @@
+# TJ-04 minimal TurboJPEG consumer (candidate prepared in PASO 35B).
+# Consumes products/turbojpeg-static.lib from the preserved R4 build ZIP
+# (evidence 108); TurboJPEG is never rebuilt here.
+#
+# Two jobs, each selected explicitly by a manual dispatch:
+#   static      compile + link + PE/COFF audit (AUT-TJ04-STATIC)
+#   functional  CPU functional and security cases on the executable accepted
+#               by D00 from a static run (AUT-TJ04-FUNCTIONAL). It never runs
+#               automatically after static.
+# This file does not modify or replace the R4 workflow or controller.
+
+name: tj04-consumer-windows
+run-name: tj04 ${{ inputs.mode }} ${{ inputs.expected_commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "static or functional"
+        required: true
+        type: choice
+        options:
+          - static
+          - functional
+      expected_commit:
+        description: "Full commit SHA approved by D00 (must equal the dispatched commit)"
+        required: true
+        type: string
+      review_reference:
+        description: "D00 resolution for the selected phase"
+        required: true
+        type: string
+      static_run_attempt:
+        description: "functional only: attempt of the accepted static run"
+        required: false
+        type: string
+        default: ""
+      approved_dependencies_sha256:
+        description: "functional only: D00-approved dependency binding digest"
+        required: false
+        type: string
+        default: ""
+      static_run_id:
+        description: "functional only: run id of the accepted static run"
+        required: false
+        type: string
+        default: ""
+      static_artifact_id:
+        description: "functional only: artifact id of the accepted static evidence"
+        required: false
+        type: string
+        default: ""
+      static_head_sha:
+        description: "functional only: head SHA of the accepted static run"
+        required: false
+        type: string
+        default: ""
+      consumer_sha256:
+        description: "functional only: accepted SHA-256 of tj04_consumer.exe"
+        required: false
+        type: string
+        default: ""
+      control_sha256:
+        description: "functional only: accepted SHA-256 of tj04_control.exe"
+        required: false
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: tj04-consumer-windows
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: powershell
+
+jobs:
+  static:
+    if: ${{ inputs.mode == 'static' }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout approved commit (tj04 only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.expected_commit }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            tj04
+          sparse-checkout-cone-mode: true
+
+      - name: Static phase (inputs, toolchain, compile, link, PE/COFF audit)
+        env:
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          REVIEW_REFERENCE: ${{ inputs.review_reference }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -I -B tj04\tj04_controller.py static `
+            --expected-commit "$env:EXPECTED_COMMIT" `
+            --review-reference "$env:REVIEW_REFERENCE" `
+            --evidence "$env:RUNNER_TEMP\tj04-evidence" `
+            --work "$env:RUNNER_TEMP\tj04-work-static"
+          exit $LASTEXITCODE
+
+      - name: Preserve static evidence (PASS, FAIL or BLOCKED)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tj04-static-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tj04-evidence
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: false
+
+  functional:
+    if: ${{ inputs.mode == 'functional' }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Checkout approved commit (tj04 only)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.expected_commit }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: |
+            tj04
+          sparse-checkout-cone-mode: true
+
+      - name: Fetch phase (network; pinned static artifact and official test images)
+        env:
+          TJ04_API_TOKEN: ${{ github.token }}
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          REVIEW_REFERENCE: ${{ inputs.review_reference }}
+          STATIC_RUN_ID: ${{ inputs.static_run_id }}
+          STATIC_RUN_ATTEMPT: ${{ inputs.static_run_attempt }}
+          APPROVED_DEPENDENCIES_SHA256: ${{ inputs.approved_dependencies_sha256 }}
+          STATIC_ARTIFACT_ID: ${{ inputs.static_artifact_id }}
+          STATIC_HEAD_SHA: ${{ inputs.static_head_sha }}
+          CONSUMER_SHA256: ${{ inputs.consumer_sha256 }}
+          CONTROL_SHA256: ${{ inputs.control_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -I -B tj04\tj04_controller.py fetch `
+            --expected-commit "$env:EXPECTED_COMMIT" `
+            --review-reference "$env:REVIEW_REFERENCE" `
+            --evidence "$env:RUNNER_TEMP\tj04-evidence" `
+            --work "$env:RUNNER_TEMP\tj04-work-functional" `
+            --static-run-id "$env:STATIC_RUN_ID" `
+            --static-run-attempt "$env:STATIC_RUN_ATTEMPT" `
+            --approved-dependencies-sha256 "$env:APPROVED_DEPENDENCIES_SHA256" `
+            --static-artifact-id "$env:STATIC_ARTIFACT_ID" `
+            --static-head-sha "$env:STATIC_HEAD_SHA" `
+            --consumer-sha256 "$env:CONSUMER_SHA256" `
+            --control-sha256 "$env:CONTROL_SHA256"
+          exit $LASTEXITCODE
+
+      - name: Functional phase (no token; job-object limits per case)
+        env:
+          EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+          REVIEW_REFERENCE: ${{ inputs.review_reference }}
+          STATIC_RUN_ID: ${{ inputs.static_run_id }}
+          STATIC_RUN_ATTEMPT: ${{ inputs.static_run_attempt }}
+          APPROVED_DEPENDENCIES_SHA256: ${{ inputs.approved_dependencies_sha256 }}
+          STATIC_ARTIFACT_ID: ${{ inputs.static_artifact_id }}
+          STATIC_HEAD_SHA: ${{ inputs.static_head_sha }}
+          CONSUMER_SHA256: ${{ inputs.consumer_sha256 }}
+          CONTROL_SHA256: ${{ inputs.control_sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -I -B tj04\tj04_controller.py functional `
+            --expected-commit "$env:EXPECTED_COMMIT" `
+            --review-reference "$env:REVIEW_REFERENCE" `
+            --evidence "$env:RUNNER_TEMP\tj04-evidence" `
+            --work "$env:RUNNER_TEMP\tj04-work-functional" `
+            --static-run-id "$env:STATIC_RUN_ID" `
+            --static-run-attempt "$env:STATIC_RUN_ATTEMPT" `
+            --approved-dependencies-sha256 "$env:APPROVED_DEPENDENCIES_SHA256" `
+            --static-artifact-id "$env:STATIC_ARTIFACT_ID" `
+            --static-head-sha "$env:STATIC_HEAD_SHA" `
+            --consumer-sha256 "$env:CONSUMER_SHA256" `
+            --control-sha256 "$env:CONTROL_SHA256"
+          exit $LASTEXITCODE
+
+      - name: Preserve functional evidence (PASS, FAIL or BLOCKED)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: tj04-functional-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tj04-evidence
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: false

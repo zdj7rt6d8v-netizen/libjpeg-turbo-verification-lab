@@ -1,0 +1,172 @@
+{
+  "schema": "TJ04_EXPECTED_V1",
+  "task": "TJ-04",
+  "prepared_in": "PASO 35B (D00-TJ04-PREP-ACT-01, AUT-TJ04-PREP)",
+  "status_note": "Candidate. Values are copied from evidence 108 and the accepted R4/R5 records; nothing here was produced by running the consumer.",
+  "repository": "zdj7rt6d8v-netizen/libjpeg-turbo-verification-lab",
+  "base_commit": "f36f44d123cacca5cf8191cf3f0555c95202b34d",
+  "build": {
+    "run_id": "50132776464",
+    "run_attempt": "1",
+    "artifact_id": "17152992256",
+    "image_os": "win22",
+    "image_version": "20261213.394.1",
+    "runs_on": "windows-2022"
+  },
+  "input_zip": {
+    "path": "tj04/input/TJ-R4-Build-50132776464.zip",
+    "bytes": 1390520,
+    "sha256": "54FECF03D32E67F47A11C1229025407F5EDE7C72E8E1945E85E34179EB3C34BA",
+    "entries": 86,
+    "manifest": {
+      "path": "SHA256-manifest.json",
+      "sha256": "BFE97A5FC91F702CE0E04F4B8660D1AE826DDE91916CB77307D816A3D8A4F7CB",
+      "entries": 85
+    },
+    "result_status": "BUILT_PENDING_R5_D00"
+  },
+  "library": {
+    "path": "products/turbojpeg-static.lib",
+    "bytes": 2634488,
+    "sha256": "DBC1F874A4191A3D9D2F6CDFEE8FE5B2D371AD0E2AD04A53F7B7B45DF744A0FC",
+    "objects": 157,
+    "version": "libjpeg-turbo 3.2.1",
+    "crt": "/MD"
+  },
+  "header": {
+    "path": "products/include/turbojpeg.h",
+    "bytes": 123532,
+    "sha256": "EE8E591463A70BDD35EC66EDF5FEE562ADFA9C95A3D537571FB954086940226D",
+    "turbojpeg_version_number": 3002000
+  },
+  "notices": {
+    "products/notices/README.ijg": "75815E3BF6484201A3C3D17A1BBF10F2E8E3237F84DF10A2357EA896DB2A81D6",
+    "products/notices/release/License.rtf": "D26120AB237F87DEA10AA4FA7FD4243CADFFD26E54EB2F3903D5FB0F8ED336B2",
+    "products/notices/LICENSE.md": "BA6BCEEBCBA0FDD35488477C2CCA8C4632CE82C74DBFBC87D886CE6FC4433579",
+    "products/notices/src/md5/md5.c": "25BF397EBC985FF415FDA40CE155061AB401F518E1638484EF72A09B63AA9D64",
+    "products/notices/src/spng/libpng-LICENSE.txt": "4F52A606EF0EB8A1BEDEE6088364F483DF777611C0D554B090BF9B0F7CD3E798",
+    "products/notices/src/spng/LICENSE": "0622B0794D0FECDE47D743F1BB70A03E6FDF082BE8E71F39DE672ED995D96FF9",
+    "products/notices/src/spng/zlib/LICENSE": "E32FF4E00D9D94930537635291DA39E7E612703334BF6FDE8C7F1686FE8A45A2",
+    "products/notices/testimages/LICENSE.txt": "1C4D5DFC985D5061BA11180A8FFB541CC1778BCCF87FD9F0FB92CBAE69D8A9CC"
+  },
+  "required_apis": [
+    "tjInitCompress",
+    "tjInitDecompress",
+    "tjDestroy",
+    "tjBufSize",
+    "tjCompress2",
+    "tjDecompress2",
+    "tjDecompressHeader3"
+  ],
+  "approved_additional_apis": [
+    "tjGetErrorStr2",
+    "tjGetErrorCode",
+    "tj3Set"
+  ],
+  "conditional_apis": {
+    "tjFree": "only for buffers allocated by TurboJPEG (compress mode 'tj')"
+  },
+  "toolchain": {
+    "policy": "BLOCKED on any mismatch; no automatic exception",
+    "vctools_version": "14.44.35207",
+    "windows_sdk_version": "10.0.26100.0",
+    "vsdevcmd": {
+      "path": "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\Common7\\Tools\\VsDevCmd.bat",
+      "bytes": 11526,
+      "sha256": "C004278E64444BF3524360F960511B5CE7B1D0306910F08A4EBCF1C42FF9BD6D"
+    },
+    "tools": {
+      "cl.exe": {
+        "path": "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\MSVC\\14.44.35207\\bin\\HostX64\\x64\\cl.exe",
+        "bytes": 677736,
+        "sha256": "E87E78B3EF6580B75AEBDA843F8A22E874612D9F766344046551399F898EB226"
+      },
+      "link.exe": {
+        "path": "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\MSVC\\14.44.35207\\bin\\HostX64\\x64\\link.exe",
+        "bytes": 3252616,
+        "sha256": "49A5DF25C3182A22684375B1D62A025016DEFFCCEA247894FE5CA2C85610C6A6"
+      },
+      "dumpbin.exe": {
+        "path": "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\MSVC\\14.44.35207\\bin\\HostX64\\x64\\dumpbin.exe",
+        "bytes": 23376,
+        "sha256": "E2C0EC987BB904ACFE88C0685CBC836E695CF22007CB17F3CE9F39E785DEC980"
+      },
+      "lib.exe": {
+        "path": "C:\\Program Files\\Microsoft Visual Studio\\2022\\Enterprise\\VC\\Tools\\MSVC\\14.44.35207\\bin\\HostX64\\x64\\lib.exe",
+        "sha256": "69317EDA3D44FD723B959C87D5A3B0617E3B7BE70B02FF3F51EC45288EC559D2"
+      }
+    },
+    "vsdevcmd_args": [
+      "-arch=amd64",
+      "-host_arch=amd64",
+      "-vcvars_ver=14.44",
+      "-winsdk=10.0.26100.0",
+      "-no_logo"
+    ]
+  },
+  "compile": {
+    "flags": ["/nologo", "/c", "/O2", "/MD", "/guard:cf", "/GS", "/sdl", "/W4", "/WX", "/Zi", "/std:c17", "/utf-8", "/Brepro"],
+    "forbidden": ["/MT", "/MTd", "/MDd", "/GL", "/DDLLDEFINE", "/D_DEBUG", "/guard:ehcont"]
+  },
+  "link": {
+    "flags": ["/nologo", "/guard:cf", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT", "/CETCOMPAT", "/MACHINE:X64", "/SUBSYSTEM:CONSOLE", "/DEBUG", "/OPT:REF", "/OPT:ICF", "/INCREMENTAL:NO", "/WX", "/VERBOSE", "/Brepro", "/DEPENDENTLOADFLAG:0x800"],
+    "consumer_include_symbols": ["tjInitCompress", "tjInitDecompress", "tjDestroy", "tjBufSize", "tjCompress2", "tjDecompress2", "tjDecompressHeader3"],
+    "system_libs": ["kernel32.lib"],
+    "forbidden": ["/FORCE", "/NODEFAULTLIB", "/LTCG", "/guard:ehcont"],
+    "excluded_this_version": {
+      "/guard:ehcont": "excluded by D00-TJ04-PREP-ACT-01"
+    }
+  },
+  "network_dlls_forbidden_in_imports": ["ws2_32.dll", "wsock32.dll", "wininet.dll", "winhttp.dll", "urlmon.dll", "dnsapi.dll", "iphlpapi.dll", "mswsock.dll"],
+  "dependencies": {
+    "closed_list": null,
+    "policy": "The observed import set of tj04_consumer.exe minus tj04_control.exe is recorded by the static job; D00 approves the closed list before the functional job. No list is assumed in advance."
+  },
+  "test_inputs": {
+    "source": "official libjpeg-turbo 3.2.1 release tarball (same tarball as the accepted R4 source)",
+    "url": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz",
+    "bytes": 2549854,
+    "sha256": "C27AD72A68AD151177929AA969AE773A2DA5AC2AF9CE946079314FDAC8CECE7F",
+    "member_prefix": "libjpeg-turbo-3.2.1/",
+    "files": {
+      "testimages/testorig.jpg": { "bytes": 5770, "sha256": "ACC6EC555D41D15B368320EDAA3B20958EE6FA97CB6E4A18D1213D5AE8BEC73B" },
+      "testimages/testimgint.jpg": { "bytes": 5756, "sha256": "491679B8057739B3C8E5BACD1E918EFB1691D271CBBD69820FF8D480DCB90963" },
+      "testimages/testimgari.jpg": { "bytes": 5126, "sha256": "4672C7F08864CD0A8C73A4FA4B66CA32B635D38464551C1ECF06564AE8C89B38" },
+      "testimages/monkey12.jpg": { "bytes": 32831, "sha256": "A3CB218412CECFA877A4ADEE520AA3D58AC0D6D0F36A7A2541E598324CE481E3" },
+      "testimages/LICENSE.txt": { "bytes": 2075, "sha256": "1C4D5DFC985D5061BA11180A8FFB541CC1778BCCF87FD9F0FB92CBAE69D8A9CC" }
+    }
+  },
+  "limits": {
+    "max_pixels": 16777216,
+    "max_pixels_unit": "pixels (width*height); TJPARAM_MAXPIXELS plus consumer pre-check before allocation",
+    "process_memory_bytes": 268435456,
+    "process_memory_unit": "bytes of committed private memory per process; enforced by a Windows job object (JOB_OBJECT_LIMIT_PROCESS_MEMORY); TJPARAM_MAXMEMORY=256 (MB) is an additional library-side limit only",
+    "case_wall_seconds": 10,
+    "case_cpu_seconds": 10,
+    "case_time_unit": "seconds; wall clock by controller watchdog (TerminateJobObject), user CPU time by JOB_OBJECT_LIMIT_PROCESS_TIME",
+    "job_minutes": 30,
+    "job_time_unit": "minutes; GitHub Actions timeout-minutes per job",
+    "scan_limit": 100,
+    "scan_limit_unit": "progressive scans; TJPARAM_SCANLIMIT (TJFLAG_LIMITSCANS is never passed because it would override the value with 500)",
+    "active_processes": 1,
+    "consumer_input_cap_bytes": 67108864,
+    "consumer_output_cap_bytes": 134217728
+  },
+  "forbidden_flags": ["TJFLAG_FORCEMMX", "TJFLAG_FORCESSE", "TJFLAG_FORCESSE2", "TJFLAG_FORCESSE3", "TJFLAG_LIMITSCANS"],
+  "official_references": [],
+  "official_references_note": "No official MD5 of libjpeg-turbo 3.2.1 maps to a consumer configuration: the CMake test MD5s are for djpeg/cjpeg/tjunittest command lines with other options and output formats. None is invented. Outputs are labelled OWN_REFERENCE (same library, other code path or run) and never presented as independent references.",
+  "simd_policy": {
+    "exact_equality_required": "All cases reachable through the approved API (integer DCT ISLOW/IFAST, fancy/fast/merged upsampling, all pixel formats and subsamplings): SIMD output SHA-256 must equal JSIMD_FORCENONE=1 output SHA-256.",
+    "justification": "libjpeg-turbo 3.2.1 CMakeLists.txt uses a single MD5 per integer-DCT test regardless of SIMD; only FLOAT DCT tests carry SIMD/FP-dependent MD5 variants (FLOATTEST8). Float DCT is not reachable through the approved API.",
+    "tolerances": "none",
+    "scalar_is_not_independent": "The JSIMD_FORCENONE path is the same library; equality proves path consistency, not correctness.",
+    "selection_evidence": "Indirect only: in-process visibility of JSIMD_FORCENONE, CPU features (SSE2/AVX2) and timing ratio. libjpeg-turbo exposes no public API that reports the selected SIMD path; the result is classified PARTIAL unless D00 accepts the indirect evidence."
+  },
+  "functional_pin_inputs": [
+    "static_run_id",
+    "static_artifact_id",
+    "static_head_sha",
+    "consumer_sha256",
+    "control_sha256"
+  ]
+}
