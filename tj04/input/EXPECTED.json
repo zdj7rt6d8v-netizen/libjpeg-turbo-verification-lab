@@ -1,7 +1,7 @@
 {
   "schema": "TJ04_EXPECTED_V1",
   "task": "TJ-04",
-  "prepared_in": "PASO 35B (D00-TJ04-PREP-ACT-01, AUT-TJ04-PREP)",
+  "prepared_in": "PASO 35B R1 (D00-TJ04-PREP-R1-ACT-01, AUT-TJ04-PREP-R1)",
   "status_note": "Candidate. Values are copied from evidence 108 and the accepted R4/R5 records; nothing here was produced by running the consumer.",
   "repository": "zdj7rt6d8v-netizen/libjpeg-turbo-verification-lab",
   "base_commit": "f36f44d123cacca5cf8191cf3f0555c95202b34d",
@@ -120,7 +120,7 @@
   "network_dlls_forbidden_in_imports": ["ws2_32.dll", "wsock32.dll", "wininet.dll", "winhttp.dll", "urlmon.dll", "dnsapi.dll", "iphlpapi.dll", "mswsock.dll"],
   "dependencies": {
     "closed_list": null,
-    "policy": "The observed import set of tj04_consumer.exe minus tj04_control.exe is recorded by the static job; D00 approves the closed list before the functional job. No list is assumed in advance."
+    "policy": "DEP-01-effective-dependencies is the only admissible static PENDING_D00. Before functional execution D00 must separately approve the dependency binding digest over the complete dependency observation and the static commit, run, attempt, artifact ID, ZIP SHA-256 and both executable SHA-256 values."
   },
   "test_inputs": {
     "source": "official libjpeg-turbo 3.2.1 release tarball (same tarball as the accepted R4 source)",
@@ -152,6 +152,10 @@
     "consumer_input_cap_bytes": 67108864,
     "consumer_output_cap_bytes": 134217728
   },
+  "warning_policy": {
+    "stop_on_warning_case": "M16 requires an actual TJERR_WARNING and interrupted output with intact canaries. No pixel buffer is written or compared after interruption.",
+    "fnv1a64_offset_basis": "14695981039346656037 (internal repeatability only)"
+  },
   "forbidden_flags": ["TJFLAG_FORCEMMX", "TJFLAG_FORCESSE", "TJFLAG_FORCESSE2", "TJFLAG_FORCESSE3", "TJFLAG_LIMITSCANS"],
   "official_references": [],
   "official_references_note": "No official MD5 of libjpeg-turbo 3.2.1 maps to a consumer configuration: the CMake test MD5s are for djpeg/cjpeg/tjunittest command lines with other options and output formats. None is invented. Outputs are labelled OWN_REFERENCE (same library, other code path or run) and never presented as independent references.",
@@ -164,6 +168,8 @@
   },
   "functional_pin_inputs": [
     "static_run_id",
+    "static_run_attempt",
+    "approved_dependencies_sha256",
     "static_artifact_id",
     "static_head_sha",
     "consumer_sha256",
