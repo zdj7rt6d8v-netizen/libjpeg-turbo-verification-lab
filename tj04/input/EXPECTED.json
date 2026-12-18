@@ -126,7 +126,7 @@
     "source": "official libjpeg-turbo 3.2.1 release tarball (same tarball as the accepted R4 source)",
     "url": "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.2.1/libjpeg-turbo-3.2.1.tar.gz",
     "bytes": 2549854,
-    "sha256": "C27AD72A68AD151177929AA969AE773A2DA5AC2AF9CE946079314FDAC8CECE7F",
+    "sha256": "C27AD72A68DA151177929AA969AE773A2DA5AC2AF9CE946079314FDAC8CECE7F",
     "member_prefix": "libjpeg-turbo-3.2.1/",
     "files": {
       "testimages/testorig.jpg": { "bytes": 5770, "sha256": "ACC6EC555D41D15B368320EDAA3B20958EE6FA97CB6E4A18D1213D5AE8BEC73B" },
