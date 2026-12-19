@@ -35,6 +35,20 @@
  *        "own" mode only. LIMITSCANS and FORCE* flags are refused: in 3.2.1
  *        processFlags() would override TJPARAM_SCANLIMIT (500) or the SIMD
  *        environment (src/turbojpeg.c 568-595).
+ *
+ * R4 rectification (D00-TJ04-FUNCTIONAL-R3-PRESERVE-RECT-R4-ACT-01,
+ * AUT-TJ04-PREP-RECT-R4-001; prepared without compiling or running it):
+ *   - "handles": every misuse check runs on its own fresh instance, destroyed
+ *     right after the check, so no instance is reused after one of its calls
+ *     failed (turbojpeg.h 1948-1950, turbojpeg.c 2016-2019). The error code
+ *     and string are printed only when the checked call returned -1, so no
+ *     stale message of an earlier call is reported (turbojpeg.c 351-359,
+ *     708-717).
+ *   - H12/H12B keep the historical SOI+EOI input (tables-only datastream);
+ *     H13/H13B use a real truncation inside SOF0; H14-H16 are deterministic
+ *     header-only fixtures (4:2:0 control, 4:1:0, 2:4).
+ *   - "compress ... own" also prints canaries_ok and buffer_owner_unchanged.
+ *   No TurboJPEG function is added to the set listed above.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -702,6 +716,9 @@ static int cmd_compress(int argc, char **argv)
     rc = tjCompress2(h, src, w, 0, hgt, pf, &jb, &js, samp, qual,
                      flags | TJFLAG_NOREALLOC);
     printf(",\"compress_rc\":%d", rc);
+    printf(",\"canaries_ok\":%s,\"buffer_owner_unchanged\":%s",
+           guarded_ok(&g) ? "true" : "false",
+           (jb == g.data && js <= bs) ? "true" : "false");
     if (!guarded_ok(&g)) {
       put_key_str("failed_step", "canary");
       ex = EX_CANARY;
@@ -739,7 +756,16 @@ static int cmd_compress(int argc, char **argv)
     if (jb != NULL) tjFree(jb);   /* allocated by TurboJPEG */
   }
 
-  if (tjDestroy(h) != 0 && ex == EX_OK) ex = EX_TJ_FATAL;
+  {
+    int drc = tjDestroy(h);
+
+    printf(",\"destroy_rc\":%d", drc);
+    if (drc != 0) {
+      put_key_str("cleanup_failed_step", "tjDestroy");
+      if (ex == EX_OK) ex = EX_TJ_FATAL;
+      else if (ex != EX_CANARY) ex = EX_INTERNAL;
+    }
+  }
   free(src);
   put_memory("mem_last");
   return finish(ex);
@@ -771,28 +797,127 @@ static int cmd_bufsize(int argc, char **argv)
 /* ------------------------------------------------------------------ */
 /* handles: misuse checks; expectations live in the controller          */
 
+/* Prints the error code and string only for a failed call (rc == -1), read
+   once right after that call (tjGetErrorStr2 clears the instance flag). */
+static void put_check_begin(const char *id, long long rc, tjhandle h,
+                            int first)
+{
+  printf("%s{\"id\":\"%s\",\"rc\":%lld", first ? "" : ",", id, rc);
+  if (rc == -1) {
+    printf(",\"error_code\":%d,\"error\":", tjGetErrorCode(h));
+    put_escaped(tjGetErrorStr2(h));
+  } else {
+    printf(",\"error_code\":null,\"error\":null");
+  }
+}
+
 static void put_check(const char *id, long long rc, tjhandle h, int first)
 {
-  printf("%s{\"id\":\"%s\",\"rc\":%lld,\"error_code\":%d,\"error\":",
-         first ? "" : ",", id, rc, tjGetErrorCode(h));
-  put_escaped(tjGetErrorStr2(h));
+  put_check_begin(id, rc, h, first);
   putchar('}');
+}
+
+static void put_init_failure(const char *id)
+{
+  printf(",{\"id\":\"%s\",\"rc\":null,\"init_failed\":true,\"error\":", id);
+  put_escaped(tjGetErrorStr2(NULL));
+  putchar('}');
+}
+
+typedef struct {
+  int created, init_failures, destroy_failures;
+} Lifecycle;
+
+static tjhandle fresh_handle(int compress, Lifecycle *lc)
+{
+  tjhandle h = compress ? tjInitCompress() : tjInitDecompress();
+
+  if (h == NULL) lc->init_failures++;
+  else lc->created++;
+  return h;
+}
+
+static void release_handle(tjhandle h, Lifecycle *lc)
+{
+  if (h != NULL && tjDestroy(h) != 0) lc->destroy_failures++;
+}
+
+/* One check on a fresh instance h_, destroyed afterwards. "call" is
+   evaluated before put_check() reads the error state. Uses "lc" of the
+   enclosing function. */
+#define FRESH_CHECK(id, compress, call) do { \
+    tjhandle h_ = fresh_handle((compress), &lc); \
+    if (h_ == NULL) { \
+      put_init_failure(id); \
+    } else { \
+      put_check((id), (long long)(call), h_, 0); \
+      release_handle(h_, &lc); \
+    } \
+  } while (0)
+
+/* Historical H12 input: SOI + EOI, a tables-only datastream
+   (turbojpeg.h 1935-1941). */
+static const unsigned char SOI_EOI[4] = { 0xFF, 0xD8, 0xFF, 0xD9 };
+
+/* Real truncation (H13): SOI, SOF0 marker, Lf = 17, P = 8, end of data. The
+   source manager then supplies a fake EOI (FF D9) (jdatasrc-tj.c 79-91), so
+   Y = X = 0xFFD9 and Nf = 0xFF; Lf - 8 = 9 differs from 3 * Nf and get_sof
+   raises JERR_BAD_LENGTH (jdmarker.c 258-280). */
+static const unsigned char TRUNC_SOF0[7] = {
+  0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08
+};
+
+/* Deterministic header-only fixtures (H14-H16). Not decodable images: no
+   DQT, DHT or entropy-coded data. Layout (ITU-T T.81 B.2): SOI; SOF0 (Lf 17,
+   P 8, Y 16, X 16, Nf 3, components 1/2/3, Tq 0); SOS (Ls 12, Ns 3, Td/Ta 0,
+   Ss 0, Se 63, Ah/Al 0); EOI. Only byte HDR_Y_SAMP_OFFSET (H1/V1 of
+   component 1) differs: 0x22 4:2:0, 0x42 4:1:0, 0x24 2:4. Header parsing
+   returns at SOS (jdmarker.c 1036-1040), before any table is needed. */
+#define HDR_FIXTURE_BYTES 37
+#define HDR_Y_SAMP_OFFSET 13
+#define HDR_FIXTURE(ysamp) { \
+  0xFF, 0xD8, \
+  0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x10, 0x03, \
+  0x01, (ysamp), 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00, \
+  0xFF, 0xDA, 0x00, 0x0C, 0x03, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, \
+  0x00, 0x3F, 0x00, \
+  0xFF, 0xD9 }
+static const unsigned char HDR_420[HDR_FIXTURE_BYTES] = HDR_FIXTURE(0x22);
+static const unsigned char HDR_410[HDR_FIXTURE_BYTES] = HDR_FIXTURE(0x42);
+static const unsigned char HDR_24[HDR_FIXTURE_BYTES] = HDR_FIXTURE(0x24);
+
+static void put_header_check(const char *id, const unsigned char *buf,
+                             unsigned long size, Lifecycle *lc)
+{
+  int w = 0, hh = 0, ss = 0, cs = 0, rc;
+  tjhandle h = fresh_handle(0, lc);
+
+  if (h == NULL) {
+    put_init_failure(id);
+    return;
+  }
+  rc = tjDecompressHeader3(h, buf, size, &w, &hh, &ss, &cs);
+  put_check_begin(id, (long long)rc, h, 0);
+  if (rc == 0)
+    printf(",\"width\":%d,\"height\":%d,\"subsamp\":%d,\"colorspace\":%d", w,
+           hh, ss, cs);
+  putchar('}');
+  release_handle(h, lc);
 }
 
 static int cmd_handles(void)
 {
   tjhandle ch, dh;
   unsigned char src[8 * 8 * 3];
-  unsigned char dst[8 * 8 * 3];
-  unsigned char dummy[4] = { 0xFF, 0xD8, 0xFF, 0xD9 };
   int w = 0, hh = 0, ss = 0, cs = 0;
-  Guarded g;
+  Guarded g, gd;
   unsigned char *jb;
   unsigned long js, bs;
-  const unsigned long dummy_size = (unsigned long)sizeof(dummy);
-  int canary;
+  Lifecycle lc = { 0, 0, 0 };
+  int canary, ex;
 
   printf("{\"tool\":\"tj04_consumer\",\"mode\":\"handles\"");
+  /* Baseline instances: created and destroyed, never given a failing call. */
   ch = tjInitCompress();
   dh = tjInitDecompress();
   printf(",\"compress_handle\":%s,\"decompress_handle\":%s",
@@ -803,9 +928,14 @@ static int cmd_handles(void)
     return finish(EX_TJ_FATAL);
   }
   memset(src, 0x80, sizeof(src));
-  memset(dst, 0, sizeof(dst));
   bs = tjBufSize(8, 8, TJSAMP_444);
   if (bs == (unsigned long)-1 || !guarded_alloc(&g, (size_t)bs)) {
+    tjDestroy(ch);
+    tjDestroy(dh);
+    return finish(EX_INTERNAL);
+  }
+  if (!guarded_alloc(&gd, (size_t)(8 * 8 * 3))) {
+    guarded_free(&g);
     tjDestroy(ch);
     tjDestroy(dh);
     return finish(EX_INTERNAL);
@@ -813,40 +943,63 @@ static int cmd_handles(void)
 
   printf(",\"checks\":[");
   put_check("H01_destroy_null", tjDestroy(NULL), NULL, 1);
-  put_check("H02_decompress_with_compress_handle",
-            tjDecompress2(ch, dummy, dummy_size, dst, 8, 0, 8, TJPF_RGB, 0),
-            ch, 0);
+  FRESH_CHECK("H02_decompress_with_compress_handle", 1,
+              tjDecompress2(h_, SOI_EOI, (unsigned long)sizeof(SOI_EOI),
+                            gd.data, 8, 0, 8, TJPF_RGB, 0));
   jb = g.data;
   js = bs;
-  put_check("H03_compress_with_decompress_handle",
-            tjCompress2(dh, src, 8, 0, 8, TJPF_RGB, &jb, &js, TJSAMP_444, 90,
-                        TJFLAG_NOREALLOC), dh, 0);
-  put_check("H04_header_null_buffer",
-            tjDecompressHeader3(dh, NULL, 0, &w, &hh, &ss, &cs), dh, 0);
-  put_check("H05_header_null_outputs",
-            tjDecompressHeader3(dh, dummy, dummy_size, NULL, NULL, NULL,
-                                NULL), dh, 0);
-  put_check("H06_scanlimit_on_compress_handle",
-            tj3Set(ch, TJPARAM_SCANLIMIT, 1), ch, 0);
-  put_check("H07_unknown_param", tj3Set(dh, 9999, 0), dh, 0);
-  put_check("H08_maxpixels_negative", tj3Set(dh, TJPARAM_MAXPIXELS, -1), dh,
-            0);
-  put_check("H09_decompress_null_input",
-            tjDecompress2(dh, NULL, 1, dst, 8, 0, 8, TJPF_RGB, 0), dh, 0);
+  FRESH_CHECK("H03_compress_with_decompress_handle", 0,
+              tjCompress2(h_, src, 8, 0, 8, TJPF_RGB, &jb, &js, TJSAMP_444,
+                          90, TJFLAG_NOREALLOC));
+  FRESH_CHECK("H04_header_null_buffer", 0,
+              tjDecompressHeader3(h_, NULL, 0, &w, &hh, &ss, &cs));
+  FRESH_CHECK("H05_header_null_outputs", 0,
+              tjDecompressHeader3(h_, SOI_EOI, (unsigned long)sizeof(SOI_EOI),
+                                  NULL, NULL, NULL, NULL));
+  FRESH_CHECK("H06_scanlimit_on_compress_handle", 1,
+              tj3Set(h_, TJPARAM_SCANLIMIT, 1));
+  FRESH_CHECK("H07_unknown_param", 0, tj3Set(h_, 9999, 0));
+  FRESH_CHECK("H08_maxpixels_negative", 0,
+              tj3Set(h_, TJPARAM_MAXPIXELS, -1));
+  FRESH_CHECK("H09_decompress_null_input", 0,
+              tjDecompress2(h_, NULL, 1, gd.data, 8, 0, 8, TJPF_RGB, 0));
   put_check("H10_bufsize_invalid_samp", (long long)(tjBufSize(8, 8, -1) ==
             (unsigned long)-1 ? -1 : 0), NULL, 0);
   put_check("H11_bufsize_zero_dims", (long long)(tjBufSize(0, 0, TJSAMP_444) ==
             (unsigned long)-1 ? -1 : 0), NULL, 0);
-  put_check("H12_header_truncated_marker_only",
-            tjDecompressHeader3(dh, dummy, dummy_size, &w, &hh, &ss, &cs),
-            dh, 0);
+  FRESH_CHECK("H12_tables_only_soi_eoi_header", 0,
+              tjDecompressHeader3(h_, SOI_EOI, (unsigned long)sizeof(SOI_EOI),
+                                  &w, &hh, &ss, &cs));
+  FRESH_CHECK("H12B_tables_only_soi_eoi_decompress", 0,
+              tjDecompress2(h_, SOI_EOI, (unsigned long)sizeof(SOI_EOI),
+                            gd.data, 8, 0, 8, TJPF_RGB, 0));
+  FRESH_CHECK("H13_truncated_sof0_header", 0,
+              tjDecompressHeader3(h_, TRUNC_SOF0,
+                                  (unsigned long)sizeof(TRUNC_SOF0), &w, &hh,
+                                  &ss, &cs));
+  FRESH_CHECK("H13B_truncated_sof0_decompress", 0,
+              tjDecompress2(h_, TRUNC_SOF0, (unsigned long)sizeof(TRUNC_SOF0),
+                            gd.data, 8, 0, 8, TJPF_RGB, 0));
+  put_header_check("H14_header_420_fixture", HDR_420,
+                   (unsigned long)sizeof(HDR_420), &lc);
+  put_header_check("H15_header_410_fixture", HDR_410,
+                   (unsigned long)sizeof(HDR_410), &lc);
+  put_header_check("H16_header_24_fixture", HDR_24,
+                   (unsigned long)sizeof(HDR_24), &lc);
   printf("]");
-  canary = guarded_ok(&g);
+  canary = guarded_ok(&g) && guarded_ok(&gd);
   printf(",\"canary_ok\":%s", canary ? "true" : "false");
+  printf(",\"fresh_handles_created\":%d,\"fresh_handle_init_failures\":%d"
+         ",\"fresh_handle_destroy_failures\":%d", lc.created,
+         lc.init_failures, lc.destroy_failures);
+  guarded_free(&gd);
   guarded_free(&g);
   printf(",\"destroy_compress_rc\":%d", tjDestroy(ch));
   printf(",\"destroy_decompress_rc\":%d", tjDestroy(dh));
-  return finish(canary ? EX_OK : EX_CANARY);
+  ex = canary ? EX_OK : EX_CANARY;
+  if (ex == EX_OK && (lc.init_failures != 0 || lc.destroy_failures != 0))
+    ex = EX_INTERNAL;
+  return finish(ex);
 }
 
 /* ------------------------------------------------------------------ */

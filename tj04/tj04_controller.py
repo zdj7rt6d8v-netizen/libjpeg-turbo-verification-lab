@@ -28,6 +28,17 @@ checks.json, verdict.json and SHA256-manifest.json.
 Status vocabulary: PASS, FAIL, BLOCKED, PARTIAL, PENDING_D00, INFO.
 Exit code: 0 for PASS or PARTIAL, 1 for FAIL, 3 for BLOCKED.
 Standard library only. Windows x64 only. Not executed during PASO 35B.
+
+R4 rectification of TJ-04 (D00-TJ04-FUNCTIONAL-R3-PRESERVE-RECT-R4-ACT-01,
+AUT-TJ04-PREP-RECT-R4-001), prepared without executing this controller:
+  A. handles(): checks H01-H16 run on fresh instances; H12/H12B (historical
+     SOI+EOI, tables-only), H13/H13B (real SOF0 truncation) and H14-H16
+     (header-only 4:2:0 control, 4:1:0 and 2:4 fixtures) carry exact
+     expectations derived from the libjpeg-turbo 3.2.1 sources.
+  B. compress_matrix(): the twelve 4:1:0 cases are kept, with the same ids,
+     as negative cases of the legacy contract (tjInitCompress: numSamp 7),
+     with exact error, canary, buffer-ownership and tjBufSize checks.
+CTX-00 is unchanged; a stricter reference format is only proposed.
 """
 
 from __future__ import annotations
@@ -1237,21 +1248,77 @@ class Functional:
         rec = self.run("H00-handles", "consumer", ["handles"], basis="API")
         doc = rec["stdout_json"] or {}
         checks = {c.get("id"): c for c in doc.get("checks", [])}
+        # H01-H11: unchanged criterion. Since R4 every check runs on its own fresh
+        # instance and the error string is reported only when rc == -1.
         expected_ids = ["H01_destroy_null", "H02_decompress_with_compress_handle",
                         "H03_compress_with_decompress_handle", "H04_header_null_buffer",
                         "H05_header_null_outputs", "H06_scanlimit_on_compress_handle",
                         "H07_unknown_param", "H08_maxpixels_negative", "H09_decompress_null_input",
-                        "H10_bufsize_invalid_samp", "H11_bufsize_zero_dims",
-                        "H12_header_truncated_marker_only"]
+                        "H10_bufsize_invalid_samp", "H11_bufsize_zero_dims"]
         for hid in expected_ids:
             item = checks.get(hid) or {}
             self.ev.require("HND-" + hid, item.get("rc") == -1 and bool(item.get("error")),
                             {"rc": item.get("rc"), "error_code": item.get("error_code")},
                             "API: invalid use returns -1 with an error string (turbojpeg.c)")
+        # R4 rectification A: exact expectations derived statically from the
+        # libjpeg-turbo 3.2.1 sources; to be confirmed by an authorized run.
+        subsamp_unknown = "tjDecompressHeader3(): Could not determine subsampling level of JPEG image"
+        exact = (
+            ("H12_tables_only_soi_eoi_header", subsamp_unknown,
+             "API: SOI+EOI is a tables-only datastream; tj3DecompressHeader returns 0 "
+             "(turbojpeg.c:1945-1950); on a fresh legacy instance subsamp is TJSAMP_UNKNOWN "
+             "(turbojpeg.c:628) and tjDecompressHeader3 throws (turbojpeg.c:2048-2050)"),
+            ("H12B_tables_only_soi_eoi_decompress", "JPEG datastream contains no image",
+             "API: tjDecompress2 calls jpeg_read_header(require_image=TRUE) (turbojpeg.c:2238); "
+             "EOI before any SOS raises JERR_NO_IMAGE (jdapimin.c:290-292, jerror.h:116)"),
+            ("H13_truncated_sof0_header", subsamp_unknown,
+             "API: JERR_BAD_LENGTH in get_sof (jdmarker.c:258-280) stops tj3DecompressHeader "
+             "before setDecompParameters; tjDecompressHeader3 does not test that return value "
+             "and throws on TJSAMP_UNKNOWN (turbojpeg.c:2044-2050)"),
+            ("H13B_truncated_sof0_decompress", "Bogus marker length",
+             "API: fake EOI after the buffer (jdatasrc-tj.c:79-91) yields Y=X=0xFFD9, Nf=0xFF; "
+             "Lf-8=9 != 3*Nf raises JERR_BAD_LENGTH (jdmarker.c:258-280, jerror.h:68), formatted "
+             "without prefix by my_error_exit (turbojpeg.c:80-86,150-160)"),
+            ("H15_header_410_fixture", subsamp_unknown,
+             "API: legacy instance numSamp=7 (turbojpeg.c:640,657-659,1908-1911); getSubsamp "
+             "never tests TJSAMP_410 (turbojpeg.c:472); fixture equals H14 except H1V1=0x42"),
+            ("H16_header_24_fixture", subsamp_unknown,
+             "API: as H15 for TJSAMP_24; fixture equals H14 except H1V1=0x24"),
+        )
+        for hid, message, basis in exact:
+            item = checks.get(hid) or {}
+            self.ev.require("HND-" + hid, item.get("rc") == -1 and item.get("error") == message,
+                            {"rc": item.get("rc"), "error_code": item.get("error_code"),
+                             "error": item.get("error"), "expected_error": message}, basis)
+        item = checks.get("H14_header_420_fixture") or {}
+        self.ev.require("HND-H14_header_420_fixture",
+                        item.get("rc") == 0 and item.get("error") is None
+                        and item.get("width") == 16 and item.get("height") == 16
+                        and item.get("subsamp") == 2 and item.get("colorspace") == 1,
+                        {k: item.get(k) for k in ("rc", "error", "width", "height", "subsamp",
+                                                  "colorspace")},
+                        "API: positive control of H15/H16; TJSAMP_420=2, TJCS_YCbCr=1 "
+                        "(turbojpeg.h:197,555); component ids 1,2,3 imply YCbCr (jdapimin.c:172-178)")
+        all_ids = expected_ids + [e[0] for e in exact] + ["H14_header_420_fixture"]
+        reported = [c.get("id") for c in doc.get("checks", [])]
+        self.ev.require("HND-check-set",
+                        len(reported) == len(all_ids) and set(reported) == set(all_ids),
+                        {"reported": [str(r) for r in reported], "expected": all_ids})
         self.ev.require("HND-destroy-and-canary",
                         doc.get("destroy_compress_rc") == 0 and doc.get("destroy_decompress_rc") == 0
                         and doc.get("canary_ok") is True, {k: doc.get(k) for k in (
                             "destroy_compress_rc", "destroy_decompress_rc", "canary_ok")})
+        self.ev.require("HND-fresh-instances",
+                        doc.get("fresh_handles_created") == 15
+                        and doc.get("fresh_handle_init_failures") == 0
+                        and doc.get("fresh_handle_destroy_failures") == 0
+                        and rec["outcome"] == "OK" and rec["security_ok"],
+                        {"outcome": rec["outcome"], "security_ok": rec["security_ok"],
+                         **{k: doc.get(k) for k in ("fresh_handles_created",
+                                                    "fresh_handle_init_failures",
+                                                    "fresh_handle_destroy_failures")}},
+                        "R4: one instance per check (H02-H09, H12, H12B, H13, H13B, H14-H16); "
+                        "no instance reused after a failed call (turbojpeg.h:1948-1950)")
 
     def bufsize(self):
         cases = [("B01-64x48-420", ["64", "48", "2"], False), ("B02-0x0", ["0", "0", "0"], True),
@@ -1309,6 +1376,45 @@ class Functional:
                     results[cid] = simd.get("output_sha256")
         return results
 
+    LEGACY_410_ERROR = "tjCompress2(): Invalid argument"
+    LEGACY_410_BASIS = ("API (legacy contract): tjInitCompress -> tj3Init -> apiVersion 3001000, "
+                        "numSamp 7 (turbojpeg.c:600-608,640,657-659,1261); tjCompress2 rejects "
+                        "TJSAMP_410=7 (turbojpeg.c:1317-1319, turbojpeg.h:248) while tjBufSize "
+                        "accepts it (TJ_NUMSAMP 9, turbojpeg.c:991-1034)")
+
+    def legacy_410_negative(self, cid, argv, w, h):
+        # R4 rectification B: the twelve 4:1:0 cases keep their ids and both modes,
+        # as negative cases of the approved seven-API legacy contract. The checks
+        # below make sure the rejection hides no canary, ownership, limit or exit
+        # anomaly.
+        simd, scalar = self.pair(cid, "consumer", argv, ("TJ_FATAL",), self.LEGACY_410_BASIS,
+                                 ".jpg", keep=True)
+        # tj3JPEGBufSize for 4:1:0: MCU 32x16, chroma factor 4*64/(32*16) = 0
+        # (turbojpeg.c:1007-1011, turbojpeg.h:300,330).
+        bufsize = ((w + 31) // 32 * 32) * ((h + 15) // 16 * 16) * 2 + 2048
+        for rec in (simd, scalar):
+            doc = rec["stdout_json"] or {}
+            self.ev.require("CMP410-" + cid + "-" + rec["mode"],
+                            rec["outcome"] == "TJ_FATAL" and rec["returncode"] == 11
+                            and not rec["timed_out"] and rec["security_ok"]
+                            and rec["stderr_bytes"] == 0
+                            and doc.get("compress_rc") == -1
+                            and doc.get("tj_error") == self.LEGACY_410_ERROR
+                            and doc.get("tj_error_code") == 1
+                            and doc.get("canaries_ok") is True
+                            and doc.get("buffer_owner_unchanged") is True
+                            and doc.get("bufsize") == bufsize
+                            and doc.get("destroy_rc") == 0
+                            and "jpeg_bytes" not in doc and "output_sha256" not in rec,
+                            {"outcome": rec["outcome"], "returncode": rec["returncode"],
+                             "compress_rc": doc.get("compress_rc"), "tj_error": doc.get("tj_error"),
+                             "tj_error_code": doc.get("tj_error_code"),
+                             "canaries_ok": doc.get("canaries_ok"),
+                             "buffer_owner_unchanged": doc.get("buffer_owner_unchanged"),
+                             "bufsize": doc.get("bufsize"), "expected_bufsize": bufsize,
+                             "destroy_rc": doc.get("destroy_rc")},
+                            self.LEGACY_410_BASIS)
+
     def compress_matrix(self):
         produced = []
         # 65500 = JPEG_MAX_DIMENSION (jmorecfg.h:158); larger is refused by jcmaster.c:186.
@@ -1320,8 +1426,11 @@ class Functional:
                 for pf in ("RGB", "BGRX"):
                     for qual in ("75", "100"):
                         cid = f"C-{w}x{h}-{samp}-{pf}-q{qual}"
-                        simd, _ = self.pair(cid, "consumer",
-                                            ["compress", str(w), str(h), pf, samp, qual, "NONE", "{OUT}", "own"],
+                        argv = ["compress", str(w), str(h), pf, samp, qual, "NONE", "{OUT}", "own"]
+                        if samp == "410":
+                            self.legacy_410_negative(cid, argv, w, h)
+                            continue
+                        simd, _ = self.pair(cid, "consumer", argv,
                                             ("OK",), "API: tjCompress2 with NOREALLOC and tjBufSize buffer",
                                             ".jpg", keep=True)
                         if simd.get("output_path"):
